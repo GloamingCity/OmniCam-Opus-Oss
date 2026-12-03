@@ -5,6 +5,8 @@
 #include <cstring>
 #include <memory>
 
+#include "leica_frame.h"
+#include "leica_wb.h"
 #include "master_engine.h"
 #include "master_style.h"
 
@@ -13,12 +15,12 @@ namespace {
 
 using namespace detail;
 
+
 constexpr size_t kToneLen = 10240;
 constexpr size_t kDiffGammaLen = 32768;
 
 struct M10rLook : Look {
     uint32_t satSteps = 0;            // 3 (color: low/medium/high) or 1 (monochrome: 0.0)
-    float grayCode = 0;               // 14-bit WB camera code for 18 % grey
     float tLt = 0, tHt = 0;           // CA9 calibration temperatures (2850 K, 6807 K)
     Mat3 fm1{}, fm2{};                // Adobe Standard ForwardMatrix 1/2
     Mat3 cmLt{}, cmHt{};              // Firmware ColorMatrix_LT / HT (Q12 -> float)
@@ -36,18 +38,13 @@ struct M10rLook : Look {
 class M10rRenderer : public Renderer {
 public:
     std::shared_ptr<const M10rLook> look;
-    Mat3 xyzToCamera{}, cc0{}, srgbToP3{};
-    double proPhotoScale = 1.0;
-    int hue = 0, sat = 0;
-    std::vector<float> hueSatTable;
+    Mat3 cc0{}, srgbToP3{};
+    LeicaSensor toM10r;               // sensor RGB -> 14-bit white-balanced M10-R raw (leica_frame.h)
     const uint16_t *tone = nullptr;   // chosen contrast step [10240]
     double satScale = 1.0;            // chosen saturation scale
 
-    void render(const Vec3 &scene, float out[3]) const override {
-        // F^-1: M10-R Adobe Standard HueSatMap inverted -> XYZ D50 -> 14-bit WB camera RGB.
-        const Vec3 a = inverseHueSat(hue, sat, hueSatTable,
-                                     {scene[0] * proPhotoScale, scene[1] * proPhotoScale, scene[2] * proPhotoScale});
-        Vec3 cam = xform(xyzToCamera, xform(kProPhotoToXyz, a));
+    void render(const Vec3 &sensor, float out[3]) const override {
+        Vec3 cam = toM10r(sensor);
         for (int i = 0; i < 3; ++i) cam[i] = std::max(cam[i], 0.0);
 
         // CC0: 14-bit WB camera RGB -> ProPhoto D50 linear [0..16383].
@@ -94,7 +91,6 @@ public:
         auto d = std::make_shared<M10rLook>();
         std::vector<float> tw;
         if (!readValue(blob, at, d->satSteps) || (d->satSteps != 1 && d->satSteps != 3) ||
-            !readValue(blob, at, d->grayCode) || !(d->grayCode > 0) ||
             !readValue(blob, at, d->tLt) || !readValue(blob, at, d->tHt) ||
             !(d->tLt > 0 && d->tHt > 0 && d->tLt != d->tHt) ||
             !readMat(blob, at, d->fm1) || !readMat(blob, at, d->fm2) ||
@@ -126,34 +122,26 @@ public:
         return ok ? d : nullptr;
     }
 
+    bool sensorInput() const override { return true; }
+
     std::unique_ptr<Renderer> prepare(const std::shared_ptr<const Look> &file, const Key &key, const Vec3 &grey) const override {
         auto look = std::static_pointer_cast<const M10rLook>(file);
         auto renderer = std::make_unique<M10rRenderer>();
-        renderer->proPhotoScale = style::proPhotoGain(grey, key);
-        if (!(renderer->proPhotoScale > 0)) return nullptr;
-
-        const double w = std::min(std::max((1.0 / key.cct - 1.0 / look->dcpT1) / (1.0 / look->dcpT2 - 1.0 / look->dcpT1), 0.0), 1.0);
-        renderer->hue = int(look->hue);
-        renderer->sat = int(look->sat);
-        renderer->hueSatTable.resize(look->hs1.size());
-        for (size_t i = 0; i < look->hs1.size(); ++i) {
-            renderer->hueSatTable[i] = float(look->hs1[i] * (1.0 - w) + look->hs2[i] * w);
-        }
-        Mat3 fm{};
-        for (int i = 0; i < 9; ++i) fm[i] = look->fm1[i] * (1.0 - w) + look->fm2[i] * w;
-        const double s = double(look->grayCode) / 0.18;
-        renderer->xyzToCamera = mul(diag(s, s, s), inv(fm));
+        leicawb::Profile src;
+        leicawb::Vec3 neutral;
+        if (!sceneLensProfile(key.lens, src) || !leicaFrameNeutral(key, neutral)) return nullptr;
+        const leicawb::Profile adobe = leicaProfile(leicawb::kM10rCm1, leicawb::kM10rCm2, look->fm1, look->fm2, look->dcpT1, look->dcpT2,
+                                                    int(look->hue), int(look->sat), look->hs1, look->hs2);
+        // The frame's own white meets the M10-R Adobe Standard ColorMatrix, which gives the white-balance gain; the firmware's own CM_LT /
+        // CM_HT turn that gain back into the white and CCT the camera itself would see (about 280 K off the Adobe scale), and those drive
+        // the dynamic CA9 CC0 (AnyCam anycam/engines/m10r.py solve_wb, --wb camera).
+        leicawb::M10rFirmware fw;
+        fw.cmLt = look->cmLt, fw.cmHt = look->cmHt, fw.xyzToPro = look->xyzToPro, fw.tLt = look->tLt, fw.tHt = look->tHt;
+        const leicawb::M10rResult wb = leicawb::m10rWb(src, adobe, fw, neutral);
+        renderer->cc0 = wb.cc0;
+        // The M10-R's exposure (AnyCam): its raw in 14-bit codes of the white level 15000.
+        if (!renderer->toM10r.prepare(key, grey, adobe, wb.whiteScene, wb.gain, leicaExposure(key, kM10rBaselineEv) * 15000.0)) return nullptr;
         renderer->srgbToP3 = mul(inv(kP3ToXyz), kSrgbToXyz);
-
-        // Dynamic CA9 CC0 at frame CCT.
-        const double gCm = std::min(std::max((1.0 / key.cct - 1.0 / look->tHt) / (1.0 / look->tLt - 1.0 / look->tHt), 0.0), 1.0);
-        Mat3 ab{};
-        for (int i = 0; i < 9; ++i) ab[i] = gCm * look->cmLt[i] + (1.0 - gCm) * look->cmHt[i];
-        const Vec3 white = whiteXyz(key.cct);
-        const Vec3 camW = xform(ab, white);
-        const Mat3 asn = diag(camW[0] / camW[1], 1.0, camW[2] / camW[1]);
-        const Mat3 ca = cat(kD50, white);
-        renderer->cc0 = mul(look->xyzToPro, mul(inv(mul(ab, ca)), asn));
 
         const int contrast = std::min(std::max(int(std::lround(style::param(key, "contrast", 0.0f, -1.0f, 1.0f))), -1), 1) + 1;
         const int saturation = (look->satSteps == 3)

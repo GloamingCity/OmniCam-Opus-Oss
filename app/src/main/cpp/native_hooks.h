@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include "master_core.h"
 
@@ -64,10 +66,14 @@ extern void *gAlgoInterfaceHandle;  // libAlgoInterface handle (its deps include
 struct MasterColorCapture {
     int cct = 0;
     std::array<float, 9> ccm{};
+    std::array<float, 3> cameraGain{};   // the frame's AWB gains (R, G, B; G = 1) from its metadata, all 0 when missing
     std::string cameraId;    // physical camera of the frame
     std::string lens;        // its scene front stage profile
     int luxIndex = -1;
     bool luxBlend = false;
+    int64_t timestamp = 0;   // the frame's sensor timestamp, its identity between the nodes of a capture
+    double ev100 = NAN;      // exposure value at ISO 100 of the frame (N^2 / t, ISO), NaN when the metadata lacks it
+    double rawBaseEv = 0;    // the raw's exposure base, log2 of the post-raw sensitivity boost / 100 (the DNG BaselineExposure)
     std::string look = "hncs";
     float toneWeight = 1;    // blend mode weights 0..1; 1 / 1 = replacement
     float colourWeight = 1;
@@ -88,5 +94,11 @@ bool masterColorCaptureInfo(void *frame, int cctFromParams, MasterColorCapture &
 // ProProc, which runs before the filter node, has of the frame). False if no such frame has been seen.
 bool masterColorSceneOfFrame(const float ccm[9], int &cct, std::string &lens);
 std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, int height);
+// HDRTransform works on `frame` (AlgoProcessData) on this thread; null when it is done.
+void masterColorSetHdrFrame(void *frame);
+// The quick image's frame, for the worker thread its HDRTransform runs on; null when it is done.
+void masterColorSetQuickHdrFrame(void *frame);
+// The HDR tail of the look that frame's LMT was baked for, null if it has none (the stock result stays).
+std::shared_ptr<const mastercolor::HdrTail> masterColorHdrTail();
 void masterColorPreparePath(const char *path);
 const char *masterColorRemapPath(const char *path, char *buf, size_t n);

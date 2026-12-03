@@ -72,18 +72,20 @@ done
 chown -R "$APP_UID:$APP_UID" "$APP/files/ricoh_gr"
 restorecon -R "$APP/files/ricoh_gr"
 
-# Master colour (大师色彩): engine data, scene front stage profiles and look tables (Lumix / film). Baked tables
+# Master colour (大师色彩): engine data, scene front stage profiles, look tables (Lumix / film) and the M9 AWB block. Baked tables
 # (files/jiege/mastercolor/live) come from the camera; they are dropped when the module changes so they
 # are rebuilt from the new data. The selected look (written by the hook) survives the refresh.
 MASTER_COLOR=$APP/files/jiege/mastercolor
 MASTER_COLOR_STAMP=$(grep '^versionCode=' "$MODDIR/module.prop")
-if [ "$(cat "$MASTER_COLOR/stamp" 2>/dev/null)" != "$MASTER_COLOR_STAMP" ] || ! cmp -s "$MODDIR/payload/master_color/hncs_engine.bin" "$MASTER_COLOR/hncs_engine.bin" || ! cmp -s "$MODDIR/payload/master_color/scene.bin" "$MASTER_COLOR/scene.bin" || ! cmp -s "$MODDIR/payload/master_color/fotufilm.bin" "$MASTER_COLOR/fotufilm.bin" || ! diff -rq "$MODDIR/payload/master_color/looks" "$MASTER_COLOR/looks" >/dev/null 2>&1; then
+if [ "$(cat "$MASTER_COLOR/stamp" 2>/dev/null)" != "$MASTER_COLOR_STAMP" ] || ! cmp -s "$MODDIR/payload/master_color/hncs_engine.bin" "$MASTER_COLOR/hncs_engine.bin" || ! cmp -s "$MODDIR/payload/master_color/scene.bin" "$MASTER_COLOR/scene.bin" || ! cmp -s "$MODDIR/payload/master_color/fotufilm.bin" "$MASTER_COLOR/fotufilm.bin" || ! cmp -s "$MODDIR/payload/master_color/m9_awb_p3.bin" "$MASTER_COLOR/m9_awb_p3.bin" || ! cmp -s "$MODDIR/payload/master_color/m240_awb.bin" "$MASTER_COLOR/m240_awb.bin" || ! diff -rq "$MODDIR/payload/master_color/looks" "$MASTER_COLOR/looks" >/dev/null 2>&1; then
     LOOK=$(cat "$MASTER_COLOR/look" 2>/dev/null)
     rm -rf "$MASTER_COLOR"
     mkdir -p "$MASTER_COLOR"
     cp "$MODDIR/payload/master_color/hncs_engine.bin" "$MASTER_COLOR/hncs_engine.bin"
     cp "$MODDIR/payload/master_color/scene.bin" "$MASTER_COLOR/scene.bin"
     cp "$MODDIR/payload/master_color/fotufilm.bin" "$MASTER_COLOR/fotufilm.bin"
+    cp "$MODDIR/payload/master_color/m9_awb_p3.bin" "$MASTER_COLOR/m9_awb_p3.bin"
+    cp "$MODDIR/payload/master_color/m240_awb.bin" "$MASTER_COLOR/m240_awb.bin"
     cp -r "$MODDIR/payload/master_color/looks" "$MASTER_COLOR/looks"
     echo "$MASTER_COLOR_STAMP" > "$MASTER_COLOR/stamp"
     [ -n "$LOOK" ] && echo "$LOOK" > "$MASTER_COLOR/look"

@@ -42,6 +42,7 @@ import local.jiege.settings.FilmChartNative
 import local.jiege.settings.FilmStyle
 import local.jiege.settings.HncsStyle
 import local.jiege.settings.MasterAlign
+import local.jiege.settings.LogStyle
 import local.jiege.settings.MasterStyle
 import local.jiege.settings.MasterStyles
 import local.jiege.settings.ModuleSettings
@@ -71,12 +72,13 @@ private const val STYLE_ADOBE_NIKON = 16
 private val CAMERA_INDICES = listOf(STYLE_HNCS, STYLE_LEICA, STYLE_LEICA_M240, STYLE_LEICA_M10R, STYLE_X100VI)
 private val ADOBE_INDICES = listOf(STYLE_BASIC, STYLE_ADOBE_SIGMA, STYLE_ADOBE_OM, STYLE_ADOBE_SONY, STYLE_ADOBE_NIKON)
 
-internal enum class LookCategory { OPPO, CAMERA, FILM, ADOBE, TONEMAP }
+internal enum class LookCategory { OPPO, CAMERA, FILM, ADOBE, TONEMAP, LOG }
 
 private fun categoryOf(styleIndex: Int): LookCategory = when (styleIndex) {
     STYLE_OPPO -> LookCategory.OPPO
     STYLE_FILM -> LookCategory.FILM
     STYLE_DARKTABLE -> LookCategory.TONEMAP
+    LogStyle.INDEX -> LookCategory.LOG
     STYLE_BASIC, STYLE_ADOBE_SIGMA, STYLE_ADOBE_OM, STYLE_ADOBE_SONY, STYLE_ADOBE_NIKON -> LookCategory.ADOBE
     else -> LookCategory.CAMERA
 }
@@ -153,6 +155,7 @@ internal fun MasterLookScreen(
     val filmSummary = remember(revision) { styleOptionSummary(STYLE_FILM, store, selections) }
     val adobeSummary = remember(lastAdobeStyle, revision) { styleOptionSummary(lastAdobeStyle, store, selections) }
     val toneMapSummary = remember(revision) { styleOptionSummary(STYLE_DARKTABLE, store, selections) }
+    val logSummary = remember(revision) { logOptionSummary(store, selections) }
 
     LazyColumn(
         state = listState,
@@ -202,6 +205,14 @@ internal fun MasterLookScreen(
                     selected = activeCategory == LookCategory.TONEMAP,
                     onSelectRadio = { activateStyle(STYLE_DARKTABLE) },
                     onOpen = { onOpenCategory(LookCategory.TONEMAP) },
+                )
+                UiDivider()
+                CouiCategoryEntryRow(
+                    title = "LOG",
+                    summary = logSummary,
+                    selected = activeCategory == LookCategory.LOG,
+                    onSelectRadio = { activateStyle(LogStyle.INDEX) },
+                    onOpen = { onOpenCategory(LookCategory.LOG) },
                 )
             }
         }
@@ -398,6 +409,28 @@ internal fun CameraLookScreen(
                 )
             }
         }
+        // A camera's option cards (Film Mode, colour, white balance, ...), in order: choosing an option also selects the camera.
+        fun choiceCard(brand: Int, itemKey: String) {
+            for (choice in style.choices()) item(key = itemKey + "_" + choice.key) {
+                var selected by remember(choice.key) { mutableIntStateOf(store.getInt(choice.key)) }
+                UiGroup(title = choice.title) {
+                    choice.labels.indices.forEachIndexed { idx, optIdx ->
+                        CouiRadioRow(
+                            title = choice.label(optIdx, selections),
+                            summary = choice.summaries?.getOrNull(optIdx)?.takeIf { it.isNotBlank() },
+                            selected = selected == optIdx && activeLook == brand,
+                            onClick = {
+                                activateBrand(brand)
+                                selected = optIdx
+                                store.setInt(choice.key, optIdx)
+                                choiceRevision++
+                            },
+                        )
+                        if (idx < choice.labels.lastIndex) UiDivider()
+                    }
+                }
+            }
+        }
         when (tabBrand) {
             STYLE_HNCS -> {
                 val choice = style.choices().firstOrNull()
@@ -532,78 +565,10 @@ internal fun CameraLookScreen(
                     }
                 }
             }
-            STYLE_CANON -> {
-                val choice = style.choices().firstOrNull()
-                if (choice != null) {
-                    item(key = "canon_choices") {
-                        var selected by remember(choice.key) { mutableIntStateOf(store.getInt(choice.key)) }
-                        UiGroup(title = choice.title) {
-                            choice.labels.indices.forEachIndexed { idx, optIdx ->
-                                CouiRadioRow(
-                                    title = choice.label(optIdx, selections),
-                                    summary = choice.summaries?.getOrNull(optIdx)?.takeIf { it.isNotBlank() },
-                                    selected = selected == optIdx && activeLook == STYLE_CANON,
-                                    onClick = {
-                                        activateBrand(STYLE_CANON)
-                                        selected = optIdx
-                                        store.setInt(choice.key, optIdx)
-                                        choiceRevision++
-                                    },
-                                )
-                                if (idx < choice.labels.lastIndex) UiDivider()
-                            }
-                        }
-                    }
-                }
-            }
-            STYLE_LEICA_M240 -> {
-                val choice = style.choices().firstOrNull()
-                if (choice != null) {
-                    item(key = "leica_m240_modes") {
-                        var selected by remember(choice.key) { mutableIntStateOf(store.getInt(choice.key)) }
-                        UiGroup(title = choice.title) {
-                            choice.labels.indices.forEachIndexed { idx, optIdx ->
-                                CouiRadioRow(
-                                    title = choice.label(optIdx, selections),
-                                    summary = choice.summaries?.getOrNull(optIdx)?.takeIf { it.isNotBlank() },
-                                    selected = selected == optIdx && activeLook == STYLE_LEICA_M240,
-                                    onClick = {
-                                        activateBrand(STYLE_LEICA_M240)
-                                        selected = optIdx
-                                        store.setInt(choice.key, optIdx)
-                                        choiceRevision++
-                                    },
-                                )
-                                if (idx < choice.labels.lastIndex) UiDivider()
-                            }
-                        }
-                    }
-                }
-            }
-            STYLE_LEICA_M10R -> {
-                val choice = style.choices().firstOrNull()
-                if (choice != null) {
-                    item(key = "leica_m10r_modes") {
-                        var selected by remember(choice.key) { mutableIntStateOf(store.getInt(choice.key)) }
-                        UiGroup(title = choice.title) {
-                            choice.labels.indices.forEachIndexed { idx, optIdx ->
-                                CouiRadioRow(
-                                    title = choice.label(optIdx, selections),
-                                    summary = choice.summaries?.getOrNull(optIdx)?.takeIf { it.isNotBlank() },
-                                    selected = selected == optIdx && activeLook == STYLE_LEICA_M10R,
-                                    onClick = {
-                                        activateBrand(STYLE_LEICA_M10R)
-                                        selected = optIdx
-                                        store.setInt(choice.key, optIdx)
-                                        choiceRevision++
-                                    },
-                                )
-                                if (idx < choice.labels.lastIndex) UiDivider()
-                            }
-                        }
-                    }
-                }
-            }
+            STYLE_CANON -> choiceCard(STYLE_CANON, "canon_choices")
+            STYLE_LEICA -> choiceCard(STYLE_LEICA, "leica_m9_wb")
+            STYLE_LEICA_M240 -> choiceCard(STYLE_LEICA_M240, "leica_m240_modes")
+            STYLE_LEICA_M10R -> choiceCard(STYLE_LEICA_M10R, "leica_m10r_modes")
             STYLE_X100VI -> {
                 val choice = style.choices().firstOrNull()
                 if (choice != null) {
@@ -1467,7 +1432,7 @@ internal fun ToneMapLookScreen(
 }
 
 @Composable
-private fun OpticalVignetteEngineGroup(
+internal fun OpticalVignetteEngineGroup(
     store: SettingsStore,
     styleIndex: Int,
     onInteract: () -> Unit,
@@ -1479,7 +1444,7 @@ private fun OpticalVignetteEngineGroup(
     UiGroup(title = "光学暗角") {
         CouiSwitchRow(
             title = "光学暗角模拟",
-            summary = "依当前焦段与画幅计算物理 cos⁴θ 暗角并关闭原生暗角",
+            summary = "在线性光上加光学暗角并关闭原生暗角，风格在光学暗角页设置",
             checked = vigOn,
             onCheckedChange = { next ->
                 onInteract()
@@ -1495,11 +1460,15 @@ private fun OpticalVignetteEngineGroup(
                 enabled = true,
             )
         }
+        if (vigOn) {
+            UiDivider()
+            VignetteStyleRows(store = store, onInteract = onInteract)
+        }
     }
 }
 
 @Composable
-private fun ExposureCompensationGroup(
+internal fun ExposureCompensationGroup(
     store: SettingsStore,
     styleIndex: Int,
     lookId: String,
@@ -1567,7 +1536,7 @@ private fun ExposureCompensationGroup(
 }
 
 @Composable
-private fun WhitePointOffsetGroup(
+internal fun WhitePointOffsetGroup(
     store: SettingsStore,
     styleIndex: Int,
     revision: Int,
@@ -1607,7 +1576,7 @@ private fun WhitePointOffsetGroup(
 }
 
 @Composable
-private fun InactiveCategoryBanner(label: String, onActivate: () -> Unit) {
+internal fun InactiveCategoryBanner(label: String, onActivate: () -> Unit) {
     UiGroup {
         UiInfoRow(
             title = label,
@@ -1619,9 +1588,27 @@ private fun InactiveCategoryBanner(label: String, onActivate: () -> Unit) {
     }
 }
 
+/** "ARRI LOG · LogC3 · Film A", the imported LUT's name when one is chosen. */
+private fun logOptionSummary(store: SettingsStore, selections: MasterStyle.IntLookup): String {
+    val family = store.getInt(LogStyle.FAMILY).coerceIn(0, LogStyle.FAMILY_LABELS.size - 1)
+    val base = LogStyle.base(selections)
+    val curve = when (family) {
+        0 -> " · " + LogStyle.ARRI_LABELS[store.getInt(LogStyle.ARRI_LOG).coerceIn(0, 1)]
+        1 -> " · " + LogStyle.APPLE_LABELS[store.getInt(LogStyle.APPLE_LOG).coerceIn(0, 1)]
+        else -> ""
+    }
+    val pick = store.getInt(LogStyle.pickKey(base))
+    val labels = LogStyle.pickLabels(base)
+    val lut = if (pick < 0) "导入 LUT" else labels.getOrElse(pick) { labels[0] }
+    val level = if (store.getInt(LogStyle.LEVEL) == 1) " · 原生" else ""
+    return "${LogStyle.FAMILY_LABELS[family]}$curve · $lut$level"
+}
+
 private fun styleOptionSummary(styleIndex: Int, store: SettingsStore, selections: MasterStyle.IntLookup): String {
     val style = MasterStyles.byIndex(styleIndex)
-    val firstChoice = style.choices().firstOrNull() ?: return style.label
+    val firstChoice = style.choices().firstOrNull { !it.key.endsWith("_wb") }
+        ?: style.choices().firstOrNull()
+        ?: return style.label
     val raw = store.getInt(firstChoice.key)
     val idx = if (firstChoice.offered(raw, selections)) raw else 0
     val chosenLabel = firstChoice.label(idx, selections)
