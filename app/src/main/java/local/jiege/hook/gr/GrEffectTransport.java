@@ -21,7 +21,7 @@ import local.jiege.hook.common.Symbols;
  */
 final class GrEffectTransport {
     private static final String TAG = "RicohGrPort";
-    private static final String GR_LMT_DIR = "/data/user/0/com.oplus.camera/files/ricoh_gr/lmt";
+    private static final String GR_LMT_DIR = GrLmtFiles.DIR;
 
     private GrEffectTransport() {}
 
@@ -51,7 +51,7 @@ final class GrEffectTransport {
         XposedBridge.hookAllMethods(XposedHelpers.findClass("com.oplus.ocs.camera.CombineLutHelper", classLoader), "init",
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    if (Boolean.TRUE.equals(loadingGrLut.get())) param.args[0] = GR_LMT_DIR;
+                    if (Boolean.TRUE.equals(loadingGrLut.get()) && GrLmtFiles.ensure()) param.args[0] = GR_LMT_DIR;
                 }
             });
     }
@@ -62,6 +62,7 @@ final class GrEffectTransport {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 GrState.currentMode = param.thisObject;
                 if (!GrState.isGrMode()) return;
+                GrLmtFiles.ensure();
                 try {
                     byte[] effect = loadEffectBytes(symbols);
                     if (effect == null || effect.length == 0) {

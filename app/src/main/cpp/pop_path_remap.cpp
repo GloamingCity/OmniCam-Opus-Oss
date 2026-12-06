@@ -41,7 +41,7 @@ static bool destExists(const char *path) {
     return ok == 0;
 }
 
-static const char *remap(const char *path, char *buf, size_t n) {
+static const char *remap(const char *path, char *buf, size_t n, bool forWrite = false) {
     if (bypass || !path) {
         return path;
     }
@@ -51,6 +51,11 @@ static const char *remap(const char *path, char *buf, size_t n) {
     masterColorPreparePath(path);
     if (const char *mapped = masterColorRemapPath(path, buf, n)) {
         return mapped;
+    }
+    if (!forWrite) {
+        if (const char *mapped = grRemapPath(path, buf, n)) {
+            return mapped;
+        }
     }
     if (const char *mapped = naturalRemapPath(path, buf, n)) {
         return mapped;
@@ -90,7 +95,8 @@ static int hookedOpenat(int dirfd, const char *path, int flags, ...) {
         __builtin_va_end(args);
     }
     char buf[512];
-    const char *mapped = remap(path, buf, sizeof(buf));
+    bool forWrite = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+    const char *mapped = remap(path, buf, sizeof(buf), forWrite);
     if (flags & O_CREAT) {
         return originalOpenat(dirfd, mapped, flags, mode);
     }
@@ -106,7 +112,8 @@ static int hookedOpen(const char *path, int flags, ...) {
         __builtin_va_end(args);
     }
     char buf[512];
-    const char *mapped = remap(path, buf, sizeof(buf));
+    bool forWrite = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_TMPFILE)) != 0;
+    const char *mapped = remap(path, buf, sizeof(buf), forWrite);
     if (flags & (O_CREAT | O_TMPFILE)) {
         return originalOpen(mapped, flags, mode);
     }
@@ -115,7 +122,7 @@ static int hookedOpen(const char *path, int flags, ...) {
 
 static int hookedFaccessat(int dirfd, const char *path, int mode, int flags) {
     char buf[512];
-    return originalFaccessat(dirfd, remap(path, buf, sizeof(buf)), mode, flags);
+    return originalFaccessat(dirfd, remap(path, buf, sizeof(buf), (mode & W_OK) != 0), mode, flags);
 }
 
 static int hookedFstatat(int dirfd, const char *path, void *st, int flags) {
@@ -125,12 +132,14 @@ static int hookedFstatat(int dirfd, const char *path, void *st, int flags) {
 
 static FILE *hookedFopen(const char *path, const char *mode) {
     char buf[512];
-    return originalFopen(remap(path, buf, sizeof(buf)), mode);
+    bool forWrite = mode && (mode[0] != 'r' || std::strchr(mode, '+') != nullptr);
+    return originalFopen(remap(path, buf, sizeof(buf), forWrite), mode);
 }
 
 static int hookedOpen2(const char *path, int flags) {
     char buf[512];
-    return originalOpen2(remap(path, buf, sizeof(buf)), flags);
+    bool forWrite = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+    return originalOpen2(remap(path, buf, sizeof(buf), forWrite), flags);
 }
 
 static void hookSymbol(HookFunction hook, void *handle, const char *symbol, void *replacement, void **original) {
