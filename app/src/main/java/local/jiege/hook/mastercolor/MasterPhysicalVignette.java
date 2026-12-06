@@ -14,6 +14,7 @@ import local.jiege.hook.common.Settings;
 import local.jiege.hook.common.Symbols;
 import local.jiege.hook.masterlut.MasterLutSlots;
 import local.jiege.settings.ModuleSettings;
+import local.jiege.hook.softlight.SoftLightPreview;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -215,6 +216,8 @@ public final class MasterPhysicalVignette {
                 if (patched == null) patched = src;
                 String m9 = LeicaAwbSampler.inject(patched);
                 if (m9 != null) patched = m9;
+                String soft = SoftLightPreview.inject(patched);
+                if (soft != null) patched = soft;
                 if (patched != src) param.setResult(patched);
             }
         });
@@ -241,6 +244,7 @@ public final class MasterPhysicalVignette {
                 }
                 if (u.enable >= 0) applyUniforms(u, ctx, classLoader);
                 LeicaAwbSampler.onShaderUse(program, u.basicTone);
+                SoftLightPreview.onShaderUse(program, u.basicTone);
             }
         });
         if (symbols.has("GlShader.setInt")) {

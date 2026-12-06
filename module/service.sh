@@ -77,7 +77,7 @@ restorecon -R "$APP/files/ricoh_gr"
 # are rebuilt from the new data. The selected look (written by the hook) survives the refresh.
 MASTER_COLOR=$APP/files/jiege/mastercolor
 MASTER_COLOR_STAMP=$(grep '^versionCode=' "$MODDIR/module.prop")
-if [ "$(cat "$MASTER_COLOR/stamp" 2>/dev/null)" != "$MASTER_COLOR_STAMP" ] || ! cmp -s "$MODDIR/payload/master_color/hncs_engine.bin" "$MASTER_COLOR/hncs_engine.bin" || ! cmp -s "$MODDIR/payload/master_color/scene.bin" "$MASTER_COLOR/scene.bin" || ! cmp -s "$MODDIR/payload/master_color/fotufilm.bin" "$MASTER_COLOR/fotufilm.bin" || ! cmp -s "$MODDIR/payload/master_color/m9_awb_p3.bin" "$MASTER_COLOR/m9_awb_p3.bin" || ! cmp -s "$MODDIR/payload/master_color/m240_awb.bin" "$MASTER_COLOR/m240_awb.bin" || ! diff -rq "$MODDIR/payload/master_color/looks" "$MASTER_COLOR/looks" >/dev/null 2>&1; then
+if [ "$(cat "$MASTER_COLOR/stamp" 2>/dev/null)" != "$MASTER_COLOR_STAMP" ] || ! cmp -s "$MODDIR/payload/master_color/hncs_engine.bin" "$MASTER_COLOR/hncs_engine.bin" || ! cmp -s "$MODDIR/payload/master_color/scene.bin" "$MASTER_COLOR/scene.bin" || ! cmp -s "$MODDIR/payload/master_color/fotufilm.bin" "$MASTER_COLOR/fotufilm.bin" || ! cmp -s "$MODDIR/payload/master_color/m9_awb_p3.bin" "$MASTER_COLOR/m9_awb_p3.bin" || ! cmp -s "$MODDIR/payload/master_color/m240_awb.bin" "$MASTER_COLOR/m240_awb.bin" || ! cmp -s "$MODDIR/payload/master_color/m10r_awb.bin" "$MASTER_COLOR/m10r_awb.bin" || ! diff -rq "$MODDIR/payload/master_color/looks" "$MASTER_COLOR/looks" >/dev/null 2>&1; then
     LOOK=$(cat "$MASTER_COLOR/look" 2>/dev/null)
     rm -rf "$MASTER_COLOR"
     mkdir -p "$MASTER_COLOR"
@@ -86,6 +86,7 @@ if [ "$(cat "$MASTER_COLOR/stamp" 2>/dev/null)" != "$MASTER_COLOR_STAMP" ] || ! 
     cp "$MODDIR/payload/master_color/fotufilm.bin" "$MASTER_COLOR/fotufilm.bin"
     cp "$MODDIR/payload/master_color/m9_awb_p3.bin" "$MASTER_COLOR/m9_awb_p3.bin"
     cp "$MODDIR/payload/master_color/m240_awb.bin" "$MASTER_COLOR/m240_awb.bin"
+    cp "$MODDIR/payload/master_color/m10r_awb.bin" "$MASTER_COLOR/m10r_awb.bin"
     cp -r "$MODDIR/payload/master_color/looks" "$MASTER_COLOR/looks"
     echo "$MASTER_COLOR_STAMP" > "$MASTER_COLOR/stamp"
     [ -n "$LOOK" ] && echo "$LOOK" > "$MASTER_COLOR/look"
@@ -253,6 +254,12 @@ done
 LEICA_OUT="$GALLERY/files/watermark_master/leica_series"
 mkdir -p "$LEICA_OUT"
 cp -f "$MODDIR/payload/leica_series/"* "$LEICA_OUT/"
+for CACHED_LEICA in "$GALLERY/files/watermark_master/personalize_leica_"*.json; do
+    [ -f "$CACHED_LEICA" ] || continue
+    if ! grep -q '"paint"' "$CACHED_LEICA" 2>/dev/null; then
+        rm -f "$CACHED_LEICA"
+    fi
+done
 chown -R "$GALLERY_UID:$GALLERY_UID" "$LEICA_OUT"
 chmod 0755 "$LEICA_OUT"
 chmod 0644 "$LEICA_OUT"/*

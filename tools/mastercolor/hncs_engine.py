@@ -111,6 +111,11 @@ HASS_TO_P3 = XYZ_TO_P3 @ cat(D50, D65) @ HASS_TO_XYZ_D50
 HDR_MAX_GAIN = 10000.0 / 203.0
 GAMMA_HASS = 563.0 / 256.0
 HDR_RGB_LIMIT = HDR_MAX_GAIN ** (1.0 / GAMMA_HASS)
+# Phocus CColorCorrect (0x180a0c7b0 / 0x180a0d9b0): near-neutral & shadow desaturation on HasselbladRGB [0, HDR_MAX_GAIN].
+CC_GRAY_LOW = 0.005
+CC_GRAY_HIGH = 0.07
+CC_DARK_DROP = 0.123
+CC_DARK_LUMA_LIMIT = 15500.0 / 65535.0
 
 FLAG_COMPANDING_GAMMA = 1 << 0
 FLAG_IS_REPRODUCTION = 1 << 1
@@ -560,6 +565,7 @@ class Engine:
         )
 
     def _colormap(self, rgb):
+        rgb = np.clip(np.asarray(rgb, dtype=np.float64), 0.0, HDR_MAX_GAIN)
         ycc = rgb @ RGB_TO_YCC.T
         y = ycc[..., 0]
         ok = y > 1e-6
@@ -573,13 +579,24 @@ class Engine:
         r0 = t[y0, x0] * (1 - f[..., :1]) + t[y0, x0 + 1] * f[..., :1]
         r1 = t[y0 + 1, x0] * (1 - f[..., :1]) + t[y0 + 1, x0 + 1] * f[..., :1]
         mapped = r0 * (1 - f[..., 1:]) + r1 * f[..., 1:]
-        chroma = mapped * y[..., None] / GRID["divFactor"]
+        mean = np.mean(rgb, axis=-1)
+        safe_mean = np.where(mean > 1e-12, mean, 1.0)
+        sat = np.where(mean > 1e-12, np.max(np.abs(rgb - mean[..., None]), axis=-1) / safe_mean, 0.0)
+        gray_w = np.where(
+            sat < CC_GRAY_HIGH,
+            (sat - CC_GRAY_LOW) / (CC_GRAY_HIGH - CC_GRAY_LOW),
+            1.0,
+        )
+        t_dark = np.maximum(1.0 - y / CC_DARK_LUMA_LIMIT, 0.0)
+        dark_w = 1.0 - CC_DARK_DROP * t_dark * t_dark
+        w = np.maximum(0.0, np.minimum(gray_w, dark_w))
+        chroma = mapped * (y * w)[..., None] / GRID["divFactor"]
         out = np.concatenate([y[..., None], chroma], -1) @ YCC_TO_RGB.T
-        return np.where(ok[..., None], out, rgb)
+        return np.clip(np.where(ok[..., None], out, rgb), 0.0, HDR_MAX_GAIN)
 
     def _p3_hdr(self, x2d_wb_scaled):
         hass = self._colormap(np.asarray(x2d_wb_scaled, dtype=np.float64) @ self.cam_to_hass.T)
-        hdr_norm = eval_1d(self.hdr_film, np.maximum(hass, 0.0) / HDR_MAX_GAIN)
+        hdr_norm = eval_1d(self.hdr_film, hass / HDR_MAX_GAIN)
         perc = np.clip(fwd_lstar(hdr_norm * HDR_MAX_GAIN) / HDR_RGB_LIMIT, 0.0, 1.0)
         if self.gradation is not None or self.gamma != 1.0 or self.contrast != 0.0:
             x_sc = np.clip(perc * HDR_RGB_LIMIT, 0.0, HDR_RGB_LIMIT)

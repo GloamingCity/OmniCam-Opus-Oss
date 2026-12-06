@@ -20,6 +20,7 @@ ADOBE_CAMERA_RAW = Path(os.environ.get("ADOBE_CAMERA_RAW", "C:/ProgramData/Adobe
 M240_PARAMS = ROOT / "实验/Leica-M240引擎/engine/params/m240_params.npz"   # tables of the Leica M240 film modes (extract_params.py), from firmware 2.1.0.0
 M10R_PARAMS = ROOT / "实验/Leica-M10R引擎/engine/params/m10r_params.npz"   # tables of the Leica M10-R colour engine (extract_params.py), from firmware 40.26.35.51
 M240_AWB_PARAMS = ROOT / "实验/Leica-M240引擎/白平衡/m240_awb_params.npz"   # Leica M240 AWB parameter block (IMG_PARA + 0x518, extract_awb_params.py), firmware 2.1.0.0
+M10R_AWB_PARAMS = ROOT / "实验/Leica-M10R引擎/engine/params/m10r_awb_params.npz"  # Leica M10-R CA9 AWB parameter block (extract_awb_params.py), firmware 40.26.35.51
 M9_UPD = ROOT / "固件/Leica-M9/m9-1_216.upd"                # Leica M9 firmware 1.216 (the .upd from the Leica download page)
 DCP_RENDER = ROOT / "研究/DCP显影"                          # dcp_render.py: DCP tag reader
 SOFT_LIGHT = ROOT / "实验/柔光替换"                           # physical HDF / black mist simulation and its GPU pyramid weights (pyramid_weights.json)

@@ -60,6 +60,9 @@ void monoPanSetFrameLux(int lux);
 void monoPanSetVignette(bool on);
 // The 35 mm equivalent focal length of the zoom bar (soft_light.cpp), 0 until it reports.
 float softLightFocalMm();
+// The soft light of a master or GR capture (soft_light.cpp): before ProProc's first tile, scatters the frame's linear source in place.
+struct CaptureKernelArgs;
+void softLightCaptureProProc(void *engine, const CaptureKernelArgs &args, const size_t *offset);
 
 // Master colour (master_color.cpp).
 extern void *gAlgoInterfaceHandle;  // libAlgoInterface handle (its deps include libcamera_metadata)
@@ -72,8 +75,7 @@ struct MasterColorCapture {
     int luxIndex = -1;
     bool luxBlend = false;
     int64_t timestamp = 0;   // the frame's sensor timestamp, its identity between the nodes of a capture
-    double ev100 = NAN;      // exposure value at ISO 100 of the frame (N^2 / t, ISO), NaN when the metadata lacks it
-    double rawBaseEv = 0;    // the raw's exposure base, log2 of the post-raw sensitivity boost / 100 (the DNG BaselineExposure)
+    double bv = NAN;         // the camera AEC's APEX BV of the frame (aecFrameBv), NaN when the metadata lacks it
     std::string look = "hncs";
     float toneWeight = 1;    // blend mode weights 0..1; 1 / 1 = replacement
     float colourWeight = 1;

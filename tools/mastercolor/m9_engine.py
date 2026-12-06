@@ -13,7 +13,7 @@ for a given output is 2.0 - 2.1 x the colour curves' through the shadows and mid
 the 18 % grey then leaves at sRGB 118 - 127 over the five contrast steps, as the colour look's 112 - 124 (the camera's metering
 puts it there in both modes).
 Exposure (AnyCam anycam/engines): the camera's raw = scene (18 % grey at 0.18) x 2^(EV - BE) in [0, 1] of its white level, the
-same for its AWB and its rendering. BE_M9 = -0.5. On the device the kernel takes the sensor RGB bridged into the M9 raw (leica_sensor.py); `render`
+same for its AWB and its rendering. BE_M9 = 0.60. On the device the kernel takes the sensor RGB bridged into the M9 raw (leica_sensor.py); `render`
 takes a scene (ProPhoto D50) under the white of a CCT: the M9 Adobe Standard HueSatMap inverted to the colorimetric scene, the
 Adobe forward matrix (interpolated in 1/T) to the white-balanced camera RGB.
 
@@ -34,7 +34,7 @@ import numpy as np
 
 PERIOD = 1021          # the .upd is XORed with a 1021-byte repeating key
 LUTS_BLOB_SIZE = 427744
-BE = -0.5   # the M9's standard rendering exposure
+BE = 0.60   # the M9 puts the 18 % grey at about 12 % of its white level (sRGB 112 - 124 over the contrast steps)
 
 
 def _recover_key(data):

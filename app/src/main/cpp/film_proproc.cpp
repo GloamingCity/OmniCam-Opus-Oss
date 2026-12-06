@@ -1279,6 +1279,7 @@ static bool filmProProcRunLite(void *engine, const CaptureKernelArgs &builder, u
 bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelArgs &builder, unsigned dim, const size_t *offset, const size_t *global,
                     const size_t *local, bool sync) {
     if (name == kLiteName) return filmProProcRunLite(engine, builder, dim, offset, global, local, sync);
+    softLightCaptureProProc(engine, builder, offset);
     leicaCaptureProProc(engine, builder, offset, global);
     using namespace clapi;
     const Arg *args = builder.begin;

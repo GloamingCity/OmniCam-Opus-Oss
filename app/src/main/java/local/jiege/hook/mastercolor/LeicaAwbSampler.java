@@ -21,7 +21,7 @@ final class LeicaAwbSampler {
 
     // Source texture coordinates of the cameras' windows: the M9 lattice of the 2608 x 1736 firmware frame (R/G windows in target
     // columns 0..28, the B windows one column left in 29..57, 19 rows), 4 taps around each centre; the M240 grid of the 2992 x 2000
-    // colour planes (30 x 30 windows of 8 x 8), 4 taps at the quarters of each window.
+    // colour planes (30 x 30 windows of 8 x 8), 4 taps at the quarters of each window; the M10-R grid of 64 x 64 uniform blocks.
     private static final String GLSL =
         "uniform int uLeicaSample;\n" +
         "vec3 leicaTap(highp vec2 uv) {\n" +
@@ -37,17 +37,21 @@ final class LeicaAwbSampler {
         "        int j = clamp(isB ? (p.x - 29) : p.x, 0, 28);\n" +
         "        c = vec2(((isB ? -16.0 : -15.0) + 87.0 * float(j + 1) + 2.0) / 2608.0, (-17.0 + 87.0 * float(i + 1) + 2.0) / 1736.0);\n" +
         "        d = vec2(1.0 / 2608.0, 1.0 / 1736.0);\n" +
-        "    } else {\n" +
+        "    } else if (uLeicaSample == 2) {\n" +
         "        int i = clamp(p.y, 0, 29), j = clamp(p.x, 0, 29);\n" +
         "        c = vec2((128.0 + 94.0 * float(j) + 4.0) / 2992.0, (183.0 + 56.0 * float(i) + 4.0) / 2000.0);\n" +
         "        d = vec2(2.0 / 2992.0, 2.0 / 2000.0);\n" +
+        "    } else {\n" +
+        "        int i = clamp(p.y, 0, 63), j = clamp(p.x, 0, 63);\n" +
+        "        c = vec2((float(j) + 0.5) / 64.0, (float(i) + 0.5) / 64.0);\n" +
+        "        d = vec2(0.25 / 64.0, 0.25 / 64.0);\n" +
         "    }\n" +
         "    highp vec3 sum = leicaTap(c + vec2(-d.x, -d.y)) + leicaTap(c + vec2(d.x, -d.y))\n" +
         "                   + leicaTap(c + vec2(-d.x, d.y)) + leicaTap(c + vec2(d.x, d.y));\n" +
         "    return vec4(clamp(sum * 0.25, 0.0, 1.0), 1.0);\n" +
         "}\n\n";
 
-    private static volatile int model;   // 0 off, 1 M9, 2 M240
+    private static volatile int model;   // 0 off, 1 M9, 2 M240, 3 M10-R
     /** BasicTone program and its uLeicaSample location, used on this thread until its draw. */
     private static final ThreadLocal<int[]> pendingProgram = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> inPass = new ThreadLocal<>();

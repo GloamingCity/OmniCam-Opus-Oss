@@ -41,6 +41,7 @@ import com.itos.coui.theme.CouiTheme
 import local.jiege.settings.FilmChartNative
 import local.jiege.settings.FilmStyle
 import local.jiege.settings.HncsStyle
+import local.jiege.settings.LeicaWb
 import local.jiege.settings.MasterAlign
 import local.jiege.settings.LogStyle
 import local.jiege.settings.MasterStyle
@@ -377,7 +378,7 @@ internal fun CameraLookScreen(
     }
 
     val style = MasterStyles.byIndex(tabBrand)
-    val parameters = remember(tabBrand, choiceRevision) { style.params(selections) }
+    val parameters = remember(tabBrand, choiceRevision) { style.params(selections).filter { it.id != "wb_kelvin" } }
     val segLabels = listOf("X2D", "M9", "M240-P", "M10-R", "X100VI")
     val segSelected = CAMERA_INDICES.indexOf(tabBrand).coerceAtLeast(0)
 
@@ -409,24 +410,55 @@ internal fun CameraLookScreen(
                 )
             }
         }
-        // A camera's option cards (Film Mode, colour, white balance, ...), in order: choosing an option also selects the camera.
-        fun choiceCard(brand: Int, itemKey: String) {
-            for (choice in style.choices()) item(key = itemKey + "_" + choice.key) {
-                var selected by remember(choice.key) { mutableIntStateOf(store.getInt(choice.key)) }
-                UiGroup(title = choice.title) {
-                    choice.labels.indices.forEachIndexed { idx, optIdx ->
-                        CouiRadioRow(
-                            title = choice.label(optIdx, selections),
-                            summary = choice.summaries?.getOrNull(optIdx)?.takeIf { it.isNotBlank() },
-                            selected = selected == optIdx && activeLook == brand,
-                            onClick = {
-                                activateBrand(brand)
-                                selected = optIdx
-                                store.setInt(choice.key, optIdx)
-                                choiceRevision++
-                            },
-                        )
-                        if (idx < choice.labels.lastIndex) UiDivider()
+        // A camera's option cards: WB first, mode/colour before params, enhancement right above exposure compensation.
+        fun choiceCard(brand: Int, itemKey: String, predicate: (MasterStyle.Choice) -> Boolean) {
+            val presetChoice = style.choices().firstOrNull { it.key.endsWith("_wb_preset") }
+            val kelvinParam = style.allParams().firstOrNull { it.id == "wb_kelvin" }
+            for (choice in style.choices()) {
+                if (choice.key.endsWith("_wb_preset") || !predicate(choice)) continue
+                item(key = itemKey + "_" + choice.key) {
+                    var selected by remember(choice.key, choiceRevision) { mutableIntStateOf(store.getInt(choice.key)) }
+                    val isWb = choice.key.endsWith("_wb")
+                    val wbId = if (isWb) choice.ids.getOrNull(selected) ?: choice.ids.firstOrNull() else null
+                    UiGroup(title = choice.title) {
+                        choice.labels.indices.forEachIndexed { idx, optIdx ->
+                            CouiRadioRow(
+                                title = choice.label(optIdx, selections),
+                                summary = choice.summaries?.getOrNull(optIdx)?.takeIf { it.isNotBlank() },
+                                selected = selected == optIdx && activeLook == brand,
+                                onClick = {
+                                    activateBrand(brand)
+                                    selected = optIdx
+                                    store.setInt(choice.key, optIdx)
+                                    choiceRevision++
+                                },
+                            )
+                            if (idx < choice.labels.lastIndex) UiDivider()
+                        }
+                        if (isWb && wbId == "preset" && presetChoice != null) {
+                            val presetSelected = store.getInt(presetChoice.key).coerceIn(0, presetChoice.labels.lastIndex)
+                            UiDivider()
+                            CouiMenuRow(
+                                title = presetChoice.title,
+                                summary = presetChoice.summaries?.getOrNull(presetSelected)?.takeIf { it.isNotBlank() },
+                                items = presetChoice.labels.toList(),
+                                selectedIndex = presetSelected,
+                                onSelect = { nextPreset ->
+                                    activateBrand(brand)
+                                    store.setInt(presetChoice.key, nextPreset)
+                                    choiceRevision++
+                                },
+                            )
+                        }
+                        if (isWb && wbId == "kelvin" && kelvinParam != null) {
+                            UiDivider()
+                            LeicaKelvinSliderRow(
+                                store = store,
+                                param = kelvinParam,
+                                revision = resetRevision + choiceRevision,
+                                onInteract = { activateBrand(brand) },
+                            )
+                        }
                     }
                 }
             }
@@ -565,10 +597,19 @@ internal fun CameraLookScreen(
                     }
                 }
             }
-            STYLE_CANON -> choiceCard(STYLE_CANON, "canon_choices")
-            STYLE_LEICA -> choiceCard(STYLE_LEICA, "leica_m9_wb")
-            STYLE_LEICA_M240 -> choiceCard(STYLE_LEICA_M240, "leica_m240_modes")
-            STYLE_LEICA_M10R -> choiceCard(STYLE_LEICA_M10R, "leica_m10r_modes")
+            STYLE_CANON -> choiceCard(STYLE_CANON, "canon_choices") { true }
+            STYLE_LEICA -> {
+                choiceCard(STYLE_LEICA, "leica_m9_wb") { it.key.endsWith("_wb") }
+                choiceCard(STYLE_LEICA, "leica_m9_wb") { !it.key.endsWith("_wb") && !it.key.endsWith("_enhance") }
+            }
+            STYLE_LEICA_M240 -> {
+                choiceCard(STYLE_LEICA_M240, "leica_m240_modes") { it.key.endsWith("_wb") }
+                choiceCard(STYLE_LEICA_M240, "leica_m240_modes") { !it.key.endsWith("_wb") && !it.key.endsWith("_enhance") }
+            }
+            STYLE_LEICA_M10R -> {
+                choiceCard(STYLE_LEICA_M10R, "leica_m10r_modes") { it.key.endsWith("_wb") }
+                choiceCard(STYLE_LEICA_M10R, "leica_m10r_modes") { !it.key.endsWith("_wb") && !it.key.endsWith("_enhance") }
+            }
             STYLE_X100VI -> {
                 val choice = style.choices().firstOrNull()
                 if (choice != null) {
@@ -590,6 +631,12 @@ internal fun CameraLookScreen(
                                             selected = selected == optIdx && activeLook == STYLE_X100VI,
                                             onClick = {
                                                 activateBrand(STYLE_X100VI)
+                                                if (selected != optIdx) {
+                                                    // Switching simulation by hand starts the parameters from default;
+                                                    // a recipe overwrites them itself (LookRecipes.apply).
+                                                    style.allParams().forEach { store.setInt(it.key, it.def) }
+                                                    resetRevision++
+                                                }
                                                 selected = optIdx
                                                 store.setInt(choice.key, optIdx)
                                                 choiceRevision++
@@ -673,6 +720,11 @@ internal fun CameraLookScreen(
                     }
                 }
             }
+        }
+        when (tabBrand) {
+            STYLE_LEICA -> choiceCard(STYLE_LEICA, "leica_m9_wb") { it.key.endsWith("_enhance") }
+            STYLE_LEICA_M240 -> choiceCard(STYLE_LEICA_M240, "leica_m240_modes") { it.key.endsWith("_enhance") }
+            STYLE_LEICA_M10R -> choiceCard(STYLE_LEICA_M10R, "leica_m10r_modes") { it.key.endsWith("_enhance") }
         }
         item(key = "camera_exposure") {
             val lookId = remember(tabBrand, choiceRevision) { style.lookId(selections) }
@@ -1536,6 +1588,55 @@ internal fun ExposureCompensationGroup(
 }
 
 @Composable
+private fun LeicaKelvinSliderRow(
+    store: SettingsStore,
+    param: MasterStyle.Param,
+    revision: Int,
+    onInteract: () -> Unit,
+) {
+    val maxIdx = LeicaWb.KELVIN_STEPS.lastIndex
+    var rawValue by remember(param.key, revision) {
+        mutableFloatStateOf(store.getInt(param.key).coerceIn(0, maxIdx).toFloat())
+    }
+    var dirty by remember(param.key, revision) { mutableStateOf(false) }
+    val intIdx = rawValue.roundToInt().coerceIn(0, maxIdx)
+    val latestIdx by rememberUpdatedState(intIdx)
+    val latestDirty by rememberUpdatedState(dirty)
+    DisposableEffect(store, param.key, revision) {
+        onDispose {
+            if (latestDirty) store.setInt(param.key, latestIdx)
+        }
+    }
+    CouiSliderRow(
+        title = param.title,
+        valueLabel = "${LeicaWb.kelvinAt(intIdx)} K",
+        value = rawValue,
+        valueRange = 0f..maxIdx.toFloat(),
+        steps = maxIdx - 1,
+        showTickMarks = false,
+        summary = param.hint.takeIf { it.isNotEmpty() },
+        resetLabel = if (intIdx != param.def) "恢复默认" else null,
+        onReset = if (intIdx != param.def) {
+            {
+                dirty = false
+                rawValue = param.def.toFloat()
+                store.setInt(param.key, param.def)
+                onInteract()
+            }
+        } else null,
+        onValueChange = {
+            rawValue = it.coerceIn(0f, maxIdx.toFloat())
+            dirty = true
+        },
+        onValueChangeFinished = {
+            dirty = false
+            store.setInt(param.key, latestIdx)
+            onInteract()
+        },
+    )
+}
+
+@Composable
 internal fun WhitePointOffsetGroup(
     store: SettingsStore,
     styleIndex: Int,
@@ -1606,7 +1707,7 @@ private fun logOptionSummary(store: SettingsStore, selections: MasterStyle.IntLo
 
 private fun styleOptionSummary(styleIndex: Int, store: SettingsStore, selections: MasterStyle.IntLookup): String {
     val style = MasterStyles.byIndex(styleIndex)
-    val firstChoice = style.choices().firstOrNull { !it.key.endsWith("_wb") }
+    val firstChoice = style.choices().firstOrNull { !it.key.endsWith("_wb") && !it.key.endsWith("_wb_preset") }
         ?: style.choices().firstOrNull()
         ?: return style.label
     val raw = store.getInt(firstChoice.key)

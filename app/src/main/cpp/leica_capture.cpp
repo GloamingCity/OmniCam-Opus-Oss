@@ -26,9 +26,10 @@
 namespace {
 
 constexpr char kTag[] = "LeicaCapture";
-constexpr int kM9 = 1, kM240 = 2;
+constexpr int kM9 = 1, kM240 = 2, kM10r = 3;
 constexpr int kM9Windows = 19 * 29;     // the firmware lattice inside its 20 x 30 block grid
 constexpr int kM240Windows = 30 * 30;
+constexpr int kM10rWindows = 64 * 64;
 
 // One work item per window: the mean of the clip-normalised source over the window, sampled as ProProc samples it.
 const char kWindowsKernels[] = R"leica_cl(
@@ -68,15 +69,27 @@ __kernel void leica_m240_windows(__global half* src, int srcW, int srcH, int src
     float3 m = leica_window(src, srcW, srcH, srcStride, outScaleW, outScaleH, offsetX, offsetY, dstW, dstH, maxValue, x0, y0, wx, wy);
     vstore4((float4)(m, 0.f), id, out);
 }
+
+// M10-R: 64 x 64 windows. lattice: 64 rows, 64 columns.
+__kernel void leica_m10r_windows(__global half* src, int srcW, int srcH, int srcStride, float outScaleW, float outScaleH,
+                                 int offsetX, int offsetY, int dstW, int dstH, float maxValue, int wy, int wx,
+                                 __global const int* lattice, __global float* out) {
+    int id = get_global_id(0);
+    if (id >= 4096) return;
+    int y0 = lattice[id / 64], x0 = lattice[64 + id % 64];
+    float3 m = leica_window(src, srcW, srcH, srcStride, outScaleW, outScaleH, offsetX, offsetY, dstW, dstH, maxValue, x0, y0, wx, wy);
+    vstore4((float4)(m, 0.f), id, out);
+}
 )leica_cl";
 
 struct Program {
     clapi::Api api;
-    void *program = nullptr, *m9 = nullptr, *m240 = nullptr;
+    void *program = nullptr, *m9 = nullptr, *m240 = nullptr, *m10r = nullptr;
     explicit Program(clapi::Api a) : api(a) {}
     ~Program() {
         if (m9) api.releaseKernel(m9);
         if (m240) api.releaseKernel(m240);
+        if (m10r) api.releaseKernel(m10r);
         if (program) api.releaseProgram(program);
     }
 };
@@ -125,6 +138,8 @@ std::unique_ptr<Program> build(const clapi::Api &api, void *context, void *queue
     if (!clapi::clOk(error, "leica createKernel m9")) return nullptr;
     built->m240 = api.createKernel(built->program, "leica_m240_windows", &error);
     if (!clapi::clOk(error, "leica createKernel m240")) return nullptr;
+    built->m10r = api.createKernel(built->program, "leica_m10r_windows", &error);
+    if (!clapi::clOk(error, "leica createKernel m10r")) return nullptr;
     return built;
 }
 
@@ -209,20 +224,55 @@ const M240Data &m240Data() {
     return data;
 }
 
+struct M10rData {
+    bool ok = false;
+    leicawb::Profile profile;
+    leicawb::M10rFirmware fw;
+    leicawb::M10rAwb awb;
+};
+
+const M10rData &m10rData() {
+    static std::once_flag once;
+    static M10rData data;
+    std::call_once(once, [] {
+        // looks/leica_m10r_color.bin (kind 17): satSteps/tLt/tHt, FM1/2, cmLt/cmHt/xyzToPro/proToSrgb/tw/tone/diffGamma/ycMatrix/satScales before HueSatMap.
+        std::vector<uint8_t> lookBlob, awbBlob;
+        auto readFw = [&](const std::vector<uint8_t> &b) {
+            if (b.size() < 208) return false;
+            float tLt = 0, tHt = 0, mat[27]{};
+            std::memcpy(&tLt, b.data() + 20, 4), std::memcpy(&tHt, b.data() + 24, 4);
+            std::memcpy(mat, b.data() + 100, sizeof(mat));
+            data.fw.tLt = tLt, data.fw.tHt = tHt;
+            for (int i = 0; i < 9; i++) data.fw.cmLt[i] = mat[i], data.fw.cmHt[i] = mat[9 + i], data.fw.xyzToPro[i] = mat[18 + i];
+            return tLt > 0 && tHt > 0 && tLt != tHt;
+        };
+        data.ok = lookProfile("leica_m10r_color.bin", 17, 12, leicawb::kM10rCm1, leicawb::kM10rCm2,
+                              [](const std::vector<uint8_t> &b) {
+                                  uint32_t satSteps = 0;
+                                  std::memcpy(&satSteps, b.data() + 16, 4);
+                                  return (satSteps == 1 || satSteps == 3) ? size_t(127168 + satSteps * 4) : size_t(0);
+                              },
+                              data.profile) &&
+                  mastercolor::detail::readFile(mastercolor::engineDir() + "/looks/leica_m10r_color.bin", lookBlob) && readFw(lookBlob) &&
+                  mastercolor::detail::readFile(mastercolor::engineDir() + "/m10r_awb.bin", awbBlob) && data.awb.load(awbBlob);
+        if (!data.ok) __android_log_print(ANDROID_LOG_ERROR, kTag, "M10-R profile or AWB block missing");
+    });
+    return data;
+}
+
 // The model's AWB on scene-referred sensor RGB windows (the frame's 18 % grey at 0.18), run once on the windows bridged under the scene
-// light: the frame's own white (its AWB gains on the sensor RGB, as the "frame" mode). BV: the frame's EV100 plus its raw exposure base
-// (log2 of the post-raw sensitivity boost / 100, the DNG BaselineExposure) minus 5, as AnyCam meters a source raw.
-bool solve(int model, const leicawb::Profile &src, const float *windows, const mastercolor::Key &key, double ev100, double rawBaseEv,
+// light: the frame's own white (its AWB gains on the sensor RGB, as the "frame" mode). bv: the frame's AEC BV (aecFrameBv).
+bool solve(int model, const leicawb::Profile &src, const float *windows, const mastercolor::Key &key, double bv,
            bool preview, const std::array<float, 3> &frameGain, leicawb::Vec3 &white, int &x, int &y) {
     if (!(frameGain[0] > 0 && frameGain[1] > 0 && frameGain[2] > 0)) return false;
     const leicawb::Vec3 scene = src.whiteOfNeutral({double(frameGain[1]) / frameGain[0], 1.0, double(frameGain[1]) / frameGain[2]});
-    const int bv = std::isfinite(ev100) ? int(std::lround((ev100 + rawBaseEv - 5.0) * 256.0)) : 1500;
+    const int bvQ8 = std::isfinite(bv) ? int(std::lround(bv * 256.0)) : 1500;
     const int hsmRounds = mastercolor::leicaHsmRounds(preview ? mastercolor::Path::Preview : mastercolor::Path::Main);
     if (model == kM9) {
         const M9Data &m9 = m9Data();
         if (!m9.ok) return false;
         const double k = mastercolor::leicaExposure(key, mastercolor::kM9BaselineEv);
-        const leicawb::M9Result r = leicawb::m9Auto(src, m9.profile, m9.awb, windows, windows + size_t(kM9Windows) * 3, scene, k, bv, true,
+        const leicawb::M9Result r = leicawb::m9Auto(src, m9.profile, m9.awb, windows, windows + size_t(kM9Windows) * 3, scene, k, bvQ8, true,
                                                     leicawb::kM9ReferenceBody, 0, hsmRounds);
         white = m9.profile.whiteOfNeutral({1.0 / r.gain[0], 1.0 / r.gain[1], 1.0 / r.gain[2]}), x = r.x, y = r.y;
         return true;
@@ -231,9 +281,18 @@ bool solve(int model, const leicawb::Profile &src, const float *windows, const m
         const M240Data &m240 = m240Data();
         if (!m240.ok) return false;
         const double k = mastercolor::leicaExposure(key, mastercolor::kM240BaselineEv);
-        const leicawb::M240AwbResult r = leicawb::m240Auto(src, m240.profile, m240.awb, windows, scene, k, bv, hsmRounds);
+        const leicawb::M240AwbResult r = leicawb::m240Auto(src, m240.profile, m240.awb, windows, scene, k, bvQ8, hsmRounds);
         if (r.gains[0] <= 0 || r.gains[2] <= 0) return false;
         white = m240.profile.whiteOfNeutral(r.neutral), x = r.x, y = r.y;
+        return true;
+    }
+    if (model == kM10r) {
+        const M10rData &m10r = m10rData();
+        if (!m10r.ok) return false;
+        const double k = mastercolor::leicaExposure(key, mastercolor::kM10rBaselineEv);
+        const leicawb::M10rAwbResult r = leicawb::m10rAuto(src, m10r.profile, m10r.fw, m10r.awb, windows, scene, k, bvQ8, hsmRounds);
+        if (r.gains[0] <= 0 || r.gains[2] <= 0) return false;
+        white = r.white, x = r.x, y = r.y;
         return true;
     }
     return false;
@@ -246,11 +305,12 @@ int leicaAwbModel(const std::string &look, const mastercolor::Params &params) {
     if (wb == params.end() || std::lround(wb->second) != 2) return 0;
     if (look == "leica_m9") return kM9;
     if (look.rfind("leica_m240_", 0) == 0) return kM240;
+    if (look.rfind("leica_m10r_", 0) == 0) return kM10r;
     return 0;
 }
 
 size_t leicaAwbPreviewWindows(int model) {
-    return model == kM9 ? size_t(2 * kM9Windows) : model == kM240 ? size_t(kM240Windows) : 0;
+    return model == kM9 ? size_t(2 * kM9Windows) : model == kM240 ? size_t(kM240Windows) : model == kM10r ? size_t(kM10rWindows) : 0;
 }
 
 void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const size_t *offset, const size_t *global) {
@@ -311,10 +371,14 @@ void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const s
         lattice.resize(19 + 29 + 29);
         leicawb::m9Lattice(height, width, lattice.data(), lattice.data() + 19, lattice.data() + 48, wy, wx);
         items = 2 * kM9Windows;
-    } else {
+    } else if (pass.model == kM240) {
         lattice.resize(30 + 30);
         leicawb::m240Lattice(height, width, lattice.data(), lattice.data() + 30, wy, wx);
         items = kM240Windows;
+    } else {
+        lattice.resize(64 + 64);
+        leicawb::m10rLattice(height, width, lattice.data(), lattice.data() + 64, wy, wx);
+        items = kM10rWindows;
     }
     int error = 0;
     void *latticeMem = api.createBuffer(context, 4 | 32, lattice.size() * sizeof(int), lattice.data(), &error);   // read only | copy host pointer
@@ -329,7 +393,7 @@ void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const s
         return;
     }
     const float maxValue = scalar<float>(args[20]);
-    void *kernel = pass.model == kM9 ? program->m9 : program->m240;
+    void *kernel = pass.model == kM9 ? program->m9 : pass.model == kM240 ? program->m240 : program->m10r;
     auto setInt = [&](unsigned i, int v) { return clOk(api.setArg(kernel, i, sizeof(v), &v), "leica arg"); };
     auto setFloat = [&](unsigned i, float v) { return clOk(api.setArg(kernel, i, sizeof(v), &v), "leica arg"); };
     bool ok = clOk(api.setArg(kernel, 0, args[0].size, args[0].value), "leica src") && clOk(api.setArg(kernel, 1, args[1].size, args[1].value), "leica srcW") &&
@@ -355,7 +419,15 @@ void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const s
     store();
 }
 
-bool leicaCaptureFrame(const mastercolor::Key &frameKey, double ev100, double rawBaseEv, LeicaFrame &out) {
+double aecFrameBv(const uint8_t *info, size_t size) {
+    constexpr size_t kBvOffset = 0xac;   // camera.qcom.core reads it here for the EXIF BrightnessValue
+    if (!info || size < kBvOffset + sizeof(float)) return NAN;
+    float bv;
+    std::memcpy(&bv, info + kBvOffset, sizeof bv);
+    return std::isfinite(bv) ? double(bv) : NAN;
+}
+
+bool leicaCaptureFrame(const mastercolor::Key &frameKey, double bv, LeicaFrame &out) {
     Pass pass;
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -374,7 +446,8 @@ bool leicaCaptureFrame(const mastercolor::Key &frameKey, double ev100, double ra
     const int model = leicaAwbModel(frameKey.look, frameKey.params);
     if (!model) return true;
     if (pass.model != model || pass.windows.empty()) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "ProProc pass of the capture has no %s windows", model == kM9 ? "M9" : "M240");
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "ProProc pass of the capture has no %s windows",
+                            model == kM9 ? "M9" : model == kM240 ? "M240" : "M10-R");
         return true;
     }
     // Exposure: ProProc's linear light is CCM * AWB * (source * ISP gain); the master engine puts the frame's 18 % grey at 0.18 through its
@@ -394,19 +467,19 @@ bool leicaCaptureFrame(const mastercolor::Key &frameKey, double ev100, double ra
     for (size_t i = 0; i < windows.size(); i++) windows[i] = float(pass.windows[i] * toScene);
     const auto start = std::chrono::steady_clock::now();
     leicawb::Vec3 white{};
-    if (!solve(model, src, windows.data(), key, ev100, rawBaseEv, false, pass.gain, white, out.x, out.y)) return true;
+    if (!solve(model, src, windows.data(), key, bv, false, pass.gain, white, out.x, out.y)) return true;
     out.hasPoint = true;
     double cct, duv;
     leicawb::cctDuv(white, cct, duv);
     __android_log_print(ANDROID_LOG_INFO, kTag,
-                        "%s AWB %dx%d lens=%s frame %dK gain (%.4f, %.4f) ev100 %.2f raw base %+.2f toScene %.3f -> plane (%d,%d) %.0fK Duv %+.4f, %lld ms",
-                        model == kM9 ? "M9" : "M240", pass.width, pass.height, key.lens.c_str(), key.cct, pass.gain[0], pass.gain[2], ev100, rawBaseEv, toScene,
+                        "%s AWB %dx%d lens=%s frame %dK gain (%.4f, %.4f) BV %.2f toScene %.3f -> plane (%d,%d) %.0fK Duv %+.4f, %lld ms",
+                        model == kM9 ? "M9" : model == kM240 ? "M240" : "M10-R", pass.width, pass.height, key.lens.c_str(), key.cct, pass.gain[0], pass.gain[2], bv, toScene,
                         out.x, out.y, cct, duv,
                         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
     return true;
 }
 
-bool leicaPreviewAwb(const mastercolor::Key &key, const float *samples, size_t count, double ev100, double rawBaseEv, int &outX, int &outY) {
+bool leicaPreviewAwb(const mastercolor::Key &key, const float *samples, size_t count, double bv, int &outX, int &outY) {
     const int model = leicaAwbModel(key.look, key.params);
     const size_t windows = leicaAwbPreviewWindows(model);
     if (!samples || !windows || count < windows * 3 || key.cct < 1500 || key.cct > 20000) return false;
@@ -440,5 +513,5 @@ bool leicaPreviewAwb(const mastercolor::Key &key, const float *samples, size_t c
         for (int c = 0; c < 3; c++) cam[3 * w + size_t(c)] = float(std::max(bal[size_t(c)] * ns[size_t(c)] * scale, 0.0));
     }
     leicawb::Vec3 white{};
-    return solve(model, src, cam.data(), key, ev100, rawBaseEv, true, key.cameraGain, white, outX, outY);
+    return solve(model, src, cam.data(), key, bv, true, key.cameraGain, white, outX, outY);
 }

@@ -593,6 +593,23 @@ bool decodePreviewCode(const double code[3], double lin[3]) {
     return true;
 }
 
+bool builtinSoftCurves(int n, float *decode, float *encode) {
+    if (!engineReady() || n < 2) return false;
+    std::lock_guard<std::mutex> lock(engineMutex);
+    if (!engineOk || engineStore.builtin.size() < 2 || !(engineStore.cap > 0.0f)) return false;
+    const float *tbl = engineStore.builtin.data();
+    const int m = int(engineStore.builtin.size());
+    for (int i = 0; i < n; i++) {
+        const double t = double(i) / double(n - 1);
+        decode[i] = float(invertTable(tbl, m, std::min(t, double(engineStore.cap))));
+        const double pos = t * t * (m - 1);
+        const int k0 = std::min(int(std::floor(pos)), m - 2);
+        const double f = pos - k0;
+        encode[i] = float(tbl[k0] * (1.0 - f) + tbl[k0 + 1] * f);
+    }
+    return true;
+}
+
 bool builtinVignetteLut(float *outCode, int w, int h) {
     if (!engineReady()) return false;
     std::lock_guard<std::mutex> lock(engineMutex);

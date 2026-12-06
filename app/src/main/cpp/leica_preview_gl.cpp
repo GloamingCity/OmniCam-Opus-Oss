@@ -23,11 +23,12 @@ namespace {
 constexpr char kTag[] = "LeicaPreviewGl";
 constexpr int kM9Rows = 19, kM9Cols = 29, kM9Windows = kM9Rows * kM9Cols;
 constexpr int kM240Side = 30;
-constexpr int kFboW = kM9Cols * 2;   // large enough for both viewports
-constexpr int kFboH = kM240Side;
+constexpr int kM10rSide = 64;
+constexpr int kFboW = kM10rSide;     // large enough for M9 (58x19), M240 (30x30) and M10-R (64x64)
+constexpr int kFboH = kM10rSide;
 
-int viewportW(int model) { return model == 1 ? kM9Cols * 2 : kM240Side; }
-int viewportH(int model) { return model == 1 ? kM9Rows : kM240Side; }
+int viewportW(int model) { return model == 1 ? kM9Cols * 2 : model == 2 ? kM240Side : kM10rSide; }
+int viewportH(int model) { return model == 1 ? kM9Rows : model == 2 ? kM240Side : kM10rSide; }
 
 struct Target {
     bool initTried = false, ok = false;
@@ -122,7 +123,7 @@ void setEnabled(GLenum cap, GLboolean on) {
 // Before the extra draw: binds the sample target and sets uLeicaSample to the model. False when no target can be used.
 extern "C" JNIEXPORT jboolean JNICALL Java_local_jiege_hook_mastercolor_LeicaAwbSampler_nativeBeginPass(JNIEnv *, jclass, jint loc, jint model) {
     Target *t = currentTarget();
-    if (!t || loc < 0 || (model != 1 && model != 2) || t->pending) return JNI_FALSE;
+    if (!t || loc < 0 || model < 1 || model > 3 || t->pending) return JNI_FALSE;
     if (!t->initTried) init(*t);
     if (!t->ok) return JNI_FALSE;
     PassState &s = pass;
@@ -204,8 +205,9 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_local_jiege_hook_mastercolor_Leica
                     readPx(size_t(i) * width + size_t(kM9Cols + j), out.data() + size_t(kM9Windows + w) * 3);
                 }
         } else {
-            out.resize(size_t(kM240Side) * kM240Side * 3);
-            for (int w = 0; w < kM240Side * kM240Side; w++) readPx(size_t(w), out.data() + size_t(w) * 3);
+            const int side = model == 2 ? kM240Side : kM10rSide;
+            out.resize(size_t(side) * side * 3);
+            for (int w = 0; w < side * side; w++) readPx(size_t(w), out.data() + size_t(w) * 3);
         }
         glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
     }

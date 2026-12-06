@@ -9,7 +9,7 @@ sit and how a film mode, contrast step and saturation step pick them:
   - gamma       4096 x u8, 12-bit linear -> 8-bit sRGB-like code (one curve for all modes)
   - saturation  256 x u8 per step, 128 = 1.0: BT.601 chroma gain on the gamma code, indexed by the 8-bit luma
 Exposure (AnyCam anycam/engines): the camera's raw = scene (18 % grey at 0.18) x 2^(EV - BE) in [0, 1] of its white level, the
-same for its AWB and its rendering. BE_M240 = 0, the white level 15000 of 14 bits shifted
+same for its AWB and its rendering. BE_M240 = 0.80 (the firmware puts the 18 % grey at 387 of 3750, 10.3 %), the white level 15000 of 14 bits shifted
 into the 12-bit colorcomp scale (3750). The white-balanced 12-bit camera RGB, clamped to [0, 4095], goes through the firmware's fixed
 sRGB colorcomp matrix (group 1) to linear sRGB code before tone gain, gamma and lumisat. On the device it is the sensor RGB bridged
 into the M240 raw (leica_sensor.py); `render` takes a scene (ProPhoto D50) under the white of a CCT: the M240 Adobe Standard
@@ -31,7 +31,7 @@ import numpy as np
 
 MODES = ("standard", "vivid", "smooth")
 KIND = 16
-BE = 0.0
+BE = 0.80
 WHITE_LEVEL = 3750.0   # 12-bit
 
 

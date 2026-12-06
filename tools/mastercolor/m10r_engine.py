@@ -11,7 +11,7 @@ The M10-R imaging pipeline (`IMG-System` B2Y + `IMG-CA9 System` ColorSpec), with
     to scene white; CC1 maps ProPhoto D50 to linear sRGB; DIFF_GAMMA maps `[0..32767]` to `[0..16383]` sRGB code; BT.601 YCbCr
     scales `(Cb, Cr)` by `sat_scale`.
 Exposure (AnyCam anycam/engines): the camera's raw = scene (18 % grey at 0.18) x 2^(EV - BE) in [0, 1] of its white level, the
-same for its AWB and its rendering. BE_M10R = 0, white level 15000 (14 bits). On the device the
+same for its AWB and its rendering. BE_M10R = 0.75 (the firmware puts the 18 % grey at 1602 of 15000, 10.7 %), white level 15000 (14 bits). On the device the
 14-bit WB camera RGB is the sensor RGB bridged into the M10-R raw (leica_sensor.py); `render` takes a scene (ProPhoto D50) under the
 white of a CCT: the M10-R Adobe Standard HueSatMap inverted, the Adobe forward matrix to the camera RGB.
 
@@ -32,7 +32,7 @@ MODES = ("color", "monochrome")
 KIND = 17
 TONE_LEN = 10240
 DG_LEN = 32768
-BE = 0.0
+BE = 0.75
 WHITE_LEVEL = 15000.0
 
 

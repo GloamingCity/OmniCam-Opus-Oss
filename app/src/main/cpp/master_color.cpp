@@ -468,18 +468,8 @@ bool masterColorCaptureInfo(void *frame, int cctFromParams, MasterColorCapture &
     float lux = -1;
     if (m.get("com.oplus.rawhdr.isp.luxindex", e)) lux = static_cast<const float *>(e.data)[0];
     else if (m.get("com.qti.chi.statsaec.AecLux", e)) lux = static_cast<const float *>(e.data)[0];
-    // The metered exposure (the Leica AWB's scene brightness): aperture, shutter and sensitivity of the frame.
-    int64_t exposureNs = 0;
-    int32_t iso = 0;
-    float aperture = 0;
-    if (m.find(m.metadata, ACAMERA_SENSOR_EXPOSURE_TIME, &e) == 0 && e.count >= 1) exposureNs = static_cast<const int64_t *>(e.data)[0];
-    if (m.find(m.metadata, ACAMERA_SENSOR_SENSITIVITY, &e) == 0 && e.count >= 1) iso = static_cast<const int32_t *>(e.data)[0];
-    if (m.find(m.metadata, ACAMERA_LENS_APERTURE, &e) == 0 && e.count >= 1) aperture = static_cast<const float *>(e.data)[0];
     if (m.find(m.metadata, ACAMERA_SENSOR_TIMESTAMP, &e) == 0 && e.count >= 1) out.timestamp = static_cast<const int64_t *>(e.data)[0];
-    if (exposureNs > 0 && iso > 0 && aperture > 0)
-        out.ev100 = std::log2(double(aperture) * aperture / (exposureNs * 1e-9)) - std::log2(iso / 100.0);
-    if (m.find(m.metadata, ACAMERA_CONTROL_POST_RAW_SENSITIVITY_BOOST, &e) == 0 && e.count >= 1 && static_cast<const int32_t *>(e.data)[0] > 0)
-        out.rawBaseEv = std::log2(static_cast<const int32_t *>(e.data)[0] / 100.0);
+    if (m.get(kAecFrameInfoTag, e)) out.bv = aecFrameBv(static_cast<const uint8_t *>(e.data), e.count);
     out.cct = cct;
     out.luxIndex = int(lux);  // fcvtzs, as hybridRawGetMetadataV3
     out.luxBlend = out.luxIndex > 280;
@@ -593,7 +583,7 @@ std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, 
     key.cameraGain = capture.cameraGain;
     if (key.path == mastercolor::Path::Main) {
         LeicaFrame frame;
-        if (leicaCaptureFrame(key, capture.ev100, capture.rawBaseEv, frame)) {
+        if (leicaCaptureFrame(key, capture.bv, frame)) {
             key.ccm = frame.ccm;
             key.cameraGain = frame.gain;
             hasPoint = frame.hasPoint, awbX = frame.x, awbY = frame.y;
@@ -691,7 +681,7 @@ extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_MasterColor_
 }
 
 extern "C" JNIEXPORT jintArray JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeSolveAwbPreview(
-    JNIEnv *env, jclass, jbyteArray keyBytes, jfloatArray samples, jdouble ev100, jdouble rawBaseEv) {
+    JNIEnv *env, jclass, jbyteArray keyBytes, jfloatArray samples, jbyteArray aecFrameInfo) {
     if (!engine() || !keyBytes || !samples) return nullptr;
     jsize kSize = env->GetArrayLength(keyBytes);
     jbyte *kData = env->GetByteArrayElements(keyBytes, nullptr);
@@ -700,11 +690,19 @@ extern "C" JNIEXPORT jintArray JNICALL Java_local_jiege_hook_mastercolor_MasterC
     if (kData) env->ReleaseByteArrayElements(keyBytes, kData, JNI_ABORT);
     if (!ok) return nullptr;
     const jsize count = env->GetArrayLength(samples);
+    double bv = NAN;
+    if (aecFrameInfo) {
+        const jsize iSize = env->GetArrayLength(aecFrameInfo);
+        if (jbyte *iData = env->GetByteArrayElements(aecFrameInfo, nullptr)) {
+            bv = aecFrameBv(reinterpret_cast<const uint8_t *>(iData), size_t(iSize));
+            env->ReleaseByteArrayElements(aecFrameInfo, iData, JNI_ABORT);
+        }
+    }
 
     jfloat *sData = env->GetFloatArrayElements(samples, nullptr);
     if (!sData) return nullptr;
     int outX = 0, outY = 0;
-    const bool solved = leicaPreviewAwb(key, sData, size_t(count), ev100, rawBaseEv, outX, outY);
+    const bool solved = leicaPreviewAwb(key, sData, size_t(count), bv, outX, outY);
     env->ReleaseFloatArrayElements(samples, sData, JNI_ABORT);
     if (!solved) return nullptr;
     jint out[2] = {outX, outY};

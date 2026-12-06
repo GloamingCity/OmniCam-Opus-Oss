@@ -76,6 +76,9 @@ std::shared_ptr<const HdrTail> hdrTailOf(const Key &key);
 bool decodePreviewCode(const double code[3], double lin[3]);
 // Precomputes a 2D vignette transfer LUT [cos4 row j in 0..h-1][code col i in 0..w-1] in [0, 1] using the full builtin curve.
 bool builtinVignetteLut(float *outCode, int w, int h);
+// The builtin curve as two tables of n samples for the preview soft light: decode[i] the linear light (the clip at 1) of code
+// i / (n - 1), encode[i] the code of linear light (i / (n - 1))^2.
+bool builtinSoftCurves(int n, float *decode, float *encode);
 // Planes R, G, B, each [B][G][R] with R fastest (BasicTone / CombineLut LMTLut layout).
 bool bake(const Key &key, std::vector<float> &lut, int threads, const std::vector<uint32_t> *only = nullptr);
 

@@ -72,6 +72,8 @@ public final class MasterColor {
     private static final long SETTING_INTERVAL_MS = 100;
 
     private static final CaptureResult.Key<Integer> AWB_CCT = key("org.quic.camera2.statsconfigs.AWBFrameControlCCT", Integer.class);
+    // The camera AEC's result of the frame; the native side takes the Leica AWB's BV from it (aecFrameBv, kAecFrameInfoTag).
+    private static final CaptureResult.Key<byte[]> AEC_FRAME_INFO = key("com.qti.stats.internal.perFrame.frameControl.AECFrameInfo", byte[].class);
 
     private static volatile boolean enabled = true;
     private static volatile String look;
@@ -116,6 +118,8 @@ public final class MasterColor {
     private static byte[] publishedAwbKey;
     private static int publishedAwbGen = -1;
     private static String publishedAwbLens;
+    private static int smootherModel;   // the camera model the smoother's history belongs to (worker only)
+    private static int sampledModel;    // the camera model the sampler last ran for (syncAwbSampler)
 
     // Preview table worker: one thread. Requests queued while a table is baking are reduced to the latest; a table
     // that is baking always finishes and is published (the preview then follows the newest within one bake), and it is
@@ -128,15 +132,15 @@ public final class MasterColor {
         final Map<String, Float> params;
         final boolean leicaAwb;
         final float[] awbSamples;
-        final double ev100, rawBaseEv;
+        final byte[] aecFrameInfo;
         Request(int generation, int cct, float[] ccm, float[] gain, String look, int tone, int colour, Map<String, Float> params,
-                String lens, boolean leicaAwb, float[] awbSamples, double ev100, double rawBaseEv) {
+                String lens, boolean leicaAwb, float[] awbSamples, byte[] aecFrameInfo) {
             this.generation = generation; this.cct = cct; this.ccm = ccm; this.gain = gain; this.look = look;
             this.tone = tone; this.colour = colour; this.params = params; this.lens = lens;
-            this.leicaAwb = leicaAwb; this.awbSamples = awbSamples; this.ev100 = ev100; this.rawBaseEv = rawBaseEv;
+            this.leicaAwb = leicaAwb; this.awbSamples = awbSamples; this.aecFrameInfo = aecFrameInfo;
         }
     }
-    private static final Request CLEAR = new Request(0, 0, null, null, null, 0, 0, null, null, false, null, Double.NaN, 0.0);
+    private static final Request CLEAR = new Request(0, 0, null, null, null, 0, 0, null, null, false, null, null);
     private static final Object QUEUE = new Object();
     private static Request pending;
     private static Thread worker;
@@ -289,18 +293,25 @@ public final class MasterColor {
 
     private static native void nativeWarm(byte[] key, boolean background);
     private static native void nativeSetPreviewAwb(int x, int y);
-    private static native int[] nativeSolveAwbPreview(byte[] key, float[] samples, double ev100, double rawBaseEv);
+    private static native int[] nativeSolveAwbPreview(byte[] key, float[] samples, byte[] aecFrameInfo);
 
-    /** The camera whose own AWB the look asks for (wb = 2): 0 none, 1 M9, 2 M240 (leica_capture.cpp leicaAwbModel). */
+    /** The camera whose own AWB the look asks for (wb = 2): 0 none, 1 M9, 2 M240, 3 M10-R (leica_capture.cpp leicaAwbModel). */
     private static int leicaAwbModel(String id, Map<String, Float> params) {
         if (id == null || params == null) return 0;
         Float wb = params.get("wb");
         if (wb == null || Math.round(wb) != 2) return 0;
-        return "leica_m9".equals(id) ? 1 : id.startsWith("leica_m240_") ? 2 : 0;
+        return "leica_m9".equals(id) ? 1 : id.startsWith("leica_m240_") ? 2 : id.startsWith("leica_m10r_") ? 3 : 0;
     }
 
     private static void syncAwbSampler() {
-        LeicaAwbSampler.setActive(inMaster && enabled ? leicaAwbModel(look, styleParams) : 0);
+        final int model = inMaster && enabled ? leicaAwbModel(look, styleParams) : 0;
+        // Windows of another camera model are not this model's: drop them, the next sample is the first of the new model.
+        if (model != sampledModel) {
+            sampledModel = model;
+            latestAwbSamples = null;
+            latestAwbSampleAt = 0;
+        }
+        LeicaAwbSampler.setActive(model);
     }
 
     static void onPreviewAwbSample(float[] samples) {
@@ -522,9 +533,17 @@ public final class MasterColor {
         if (request != CLEAR) {
             Map<String, Float> params = request.params;
             int[] awbPt = null;
+            if (request.leicaAwb) {
+                // Each camera model has its own gain plane: its history is no start for another's.
+                final int model = leicaAwbModel(request.look, params);
+                if (model != smootherModel) {
+                    smootherModel = model;
+                    awbSmoother.reset();
+                }
+            }
             if (request.leicaAwb && request.awbSamples != null) {
                 byte[] baseKey = keyBytes(request.cct, request.ccm, request.gain, request.look, request.tone, request.colour, params, request.lens);
-                awbPt = nativeSolveAwbPreview(baseKey, request.awbSamples, request.ev100, request.rawBaseEv);
+                awbPt = nativeSolveAwbPreview(baseKey, request.awbSamples, request.aecFrameInfo);
                 if (awbPt != null && awbPt.length == 2) {
                     awbPt = awbSmoother.add(awbPt[0], awbPt[1], System.nanoTime());
                     nativeSetPreviewAwb(awbPt[0], awbPt[1]);
@@ -839,20 +858,12 @@ public final class MasterColor {
         Map<String, Float> keyParams = previewParams();
         boolean leicaAwb = leicaAwbModel(look, keyParams) != 0;
         if (leicaAwb) {
-            Long exposureNs = read(metadata, CaptureResult.SENSOR_EXPOSURE_TIME);
-            Integer iso = read(metadata, CaptureResult.SENSOR_SENSITIVITY);
-            Float aperture = read(metadata, CaptureResult.LENS_APERTURE);
-            double ev100 = (exposureNs != null && exposureNs > 0 && iso != null && iso > 0 && aperture != null && aperture > 0)
-                ? (Math.log((double) aperture * aperture / (exposureNs * 1e-9)) - Math.log(iso / 100.0)) / Math.log(2.0)
-                : Double.NaN;
-            // The raw's exposure base (the DNG BaselineExposure): log2 of the post-raw sensitivity boost / 100.
-            Integer boost = read(metadata, CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
-            double rawBaseEv = boost != null && boost > 0 ? Math.log(boost / 100.0) / Math.log(2.0) : 0.0;
+            byte[] aecFrameInfo = read(metadata, AEC_FRAME_INFO);
             float[] samples = latestAwbSamples;
             if (samples != null && now - latestAwbSampleAt > 2000) samples = null;
             keyIdentity = id;
             previewKey = null;
-            submit(new Request(generation, keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens, true, samples, ev100, rawBaseEv));
+            submit(new Request(generation, keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens, true, samples, aecFrameInfo));
             return;
         }
         byte[] key = keyBytes(keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens);
@@ -861,7 +872,7 @@ public final class MasterColor {
         keyIdentity = id;
         previewKey = key;
         Log.i(TAG, "preview key camera=" + id + " look=" + look + " cct=" + keyCct);
-        submit(new Request(generation, keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens, false, null, Double.NaN, 0.0));
+        submit(new Request(generation, keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens, false, null, null));
     }
 
     /** The style settings of a preview key: the selection's, and "exact" = 0 while a film's exact lattice is still being built. */

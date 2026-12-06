@@ -21,7 +21,7 @@ namespace mastercolor {
 
 // Each camera's standard rendering exposure (AnyCam BE): its raw = sensor RGB (the frame's 18 % grey at 0.18) x 2^(EV - BE), in [0, 1]
 // of its white level, the same for its firmware AWB and its rendering.
-constexpr double kM9BaselineEv = -0.5, kM240BaselineEv = 0.0, kM10rBaselineEv = 0.0;
+constexpr double kM9BaselineEv = 0.60, kM240BaselineEv = 0.80, kM10rBaselineEv = 0.75;
 // 2^(EV - BE) with the key's exposure compensation.
 double leicaExposure(const Key &key, double baselineEv);
 

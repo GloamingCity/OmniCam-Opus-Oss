@@ -131,6 +131,49 @@ struct M10rResult {
 M10rResult m10rWb(const Profile &src, const Profile &adobe, const M10rFirmware &fw, const Vec3 &srcNeutral, double cct = 0, double duv = 0);
 Mat3 m10rCc0(const M10rFirmware &fw, const Vec3 &whiteFw, double cctFw);
 
+// The CA9 AWB (Leica-M10R引擎/engine/m10r_awb.py is the reference; parameters: tools/mastercolor/m10r_awb.py).
+class M10rAwb {
+public:
+    // m10r_awb.bin
+    bool load(const std::vector<uint8_t> &blob);
+    // 64 x 64 x (R, G, B) block means in 14-bit raw codes; extBv = APEX BV x 256 + 256. Gives the Q8 gains (R, 256, B) and the plane point.
+    void run(const uint16_t *rgb4096x3, int extBv, int gains[3], int &x, int &y, int mode = 1) const;
+    void gainsAt(int x, int y, int gains[3]) const;
+    // Presets in menu order (0 .. 7) and the 63-step Kelvin ladder (2000 .. 13100 K).
+    void preset(int index, int &x, int &y) const;
+    void kelvin(double k, int &x, int &y) const;
+
+private:
+    int16_t axis_[4]{}, pct_[3]{}, bvDiff_[6]{}, z1_[3]{}, defX_[17]{}, defY_[17]{};
+    int32_t bvCurves_[8][8]{};
+    int16_t presets_[8][2]{}, kelvin_[63][2]{};
+    uint16_t thresh_[4]{}, calib_[8]{};
+    std::vector<uint8_t> zoneLut_;
+    int sb_ = 0, r8_ = 0, sl_ = 0, r5_ = 0;
+    int bvWeight(int cid, int extBv) const;
+    void bvDiffWeights(int extBv, int &dwSmall, int &dwDiffNeg) const;
+    int pctWeight(int p) const;
+};
+
+M10rResult m10rGainAtPoint(const Profile &src, const M10rFirmware &fw, const M10rAwb &awb, const Vec3 &srcNeutral, int x, int y);
+M10rResult m10rPreset(const Profile &src, const M10rFirmware &fw, const M10rAwb &awb, const Vec3 &srcNeutral, int preset);
+M10rResult m10rKelvin(const Profile &src, const M10rFirmware &fw, const M10rAwb &awb, const Vec3 &srcNeutral, double kelvin);
+
+// Uniform 64 x 64 active-frame block grid on a frame of h x w: window rows/cols and size.
+void m10rLattice(int h, int w, int ys[64], int xs[64], int &wy, int &wx);
+
+struct M10rAwbResult {
+    Vec3 white{}, neutral{};
+    Mat3 cc0{};
+    int gains[3] = {0, 256, 0};
+    int x = 0, y = 0;
+};
+
+// rgb: 4096 block means (row major 64 x 64) of linear source camera RGB in [0, 1] of its clip. scene: the bridge's white, the scene light.
+// k: exposure bridge into the M10-R raw (1.0 = white level 15000); bv: metered BV x 256 (extBv = bv + 256).
+M10rAwbResult m10rAuto(const Profile &src, const Profile &m10r, const M10rFirmware &fw, const M10rAwb &awb, const float *rgb4096x3,
+                       const Vec3 &scene, double k, int bv, int hsmRounds = 24);
+
 // ---------------------------------------------------------------- M240
 struct M240Result {
     Vec3 whiteScene{}, gain{};
@@ -147,8 +190,9 @@ public:
     // (8 x 8 blocks); bv = APEX BV x 256. Gives the Q8 gains (R, 256, B) and the plane point.
     void run(const uint32_t *blocks900x4, int bv, int gains[3], int &x, int &y) const;
     void gainsAt(int x, int y, int gains[3]) const;
-    // Presets in menu order (0 .. 7).
+    // Presets in menu order (0 .. 7) and the 63-step Kelvin ladder (2000 .. 13100 K; slot 63 is unused).
     void preset(int index, int &x, int &y) const;
+    void kelvin(double k, int &x, int &y) const;
 
 private:
     int16_t axis_[4]{}, pct_[3]{}, defX_[16]{}, defY_[16]{}, bvCurves_[8][7]{}, presets_[8][2]{}, kelvin_[64][2]{}, z0_[3]{}, locus_[7]{};
@@ -158,6 +202,9 @@ private:
     int bvWeight(int bv, int cluster) const;
     int pctWeight(int pct) const;
 };
+
+M240Result m240Preset(const Profile &src, const M240Awb &awb, const Vec3 &srcNeutral, int preset);
+M240Result m240Kelvin(const Profile &src, const M240Awb &awb, const Vec3 &srcNeutral, double kelvin);
 
 // The firmware's 30 x 30 window grid (the 2000 x 2992 colour planes of the 4000 x 5984 sensor) scaled to a frame of h x w: window
 // rows and columns (top left) and the window size.

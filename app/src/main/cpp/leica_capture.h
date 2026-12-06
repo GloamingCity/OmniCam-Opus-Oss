@@ -8,14 +8,14 @@
 // The pass is recorded with the CCM and AWB gains ProProc applies (what makes the frame's LMT input) and its ISP gain. The frame's
 // BasicTone pass finds it by its metadata CCM (within one step of the ISP's CCM grid: the metadata can carry another frame of the
 // burst) and, with the frame's lens, CCT and metered exposure, puts the windows at the master engine's exposure (the frame's 18 % grey
-// at 0.18, through the same front stage), meters BV from the frame's aperture / shutter / ISO and runs the firmware AWB once on the
+// at 0.18, through the same front stage), takes BV from the camera AEC's own result for the frame (aecFrameBv) and runs the firmware AWB once on the
 // windows bridged under the scene light, the frame's own white (leica_wb.cpp). Its plane point (awb_x, awb_y; leica_frame.h) and the pass's CCM and gains (Key::cameraGain) go into the
 // key of the LMT it bakes: the Leica styles render that same sensor RGB.
 #pragma once
 
 #include <array>
-#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 #include "capture_dump.h"
@@ -36,8 +36,13 @@ struct LeicaFrame {
     bool hasPoint = false;
     int x = 0, y = 0;
 };
-// The ProProc pass of the frame of `frameKey` (its metadata CCM, lens, CCT, luxBlend, look and settings) and ev100, the firmware AWB
+// The Leica AWB's scene brightness is the camera AEC's own APEX BV of the frame, the value the camera writes as the EXIF
+// BrightnessValue: the float at 0xac of the frame's AEC result (tag kAecFrameInfoTag), read the same way for the preview and capture.
+constexpr const char *kAecFrameInfoTag = "com.qti.stats.internal.perFrame.frameControl.AECFrameInfo";
+// The BV in an AECFrameInfo blob; NaN when the blob is missing or too short.
+double aecFrameBv(const uint8_t *info, size_t size);
+// The ProProc pass of the frame of `frameKey` (its metadata CCM, lens, CCT, luxBlend, look and settings) and its AEC BV, the firmware AWB
 // solved when the look asks for it (an error is logged when it cannot be). False when no pass is recorded for the frame.
-bool leicaCaptureFrame(const mastercolor::Key &frameKey, double ev100, double rawBaseEv, LeicaFrame &out);
+bool leicaCaptureFrame(const mastercolor::Key &frameKey, double bv, LeicaFrame &out);
 // Preview AWB of the key's look from GPU-sampled LMT-input codes in [0, 1] (leicaAwbPreviewWindows triples).
-bool leicaPreviewAwb(const mastercolor::Key &key, const float *samples, size_t count, double ev100, double rawBaseEv, int &outX, int &outY);
+bool leicaPreviewAwb(const mastercolor::Key &key, const float *samples, size_t count, double bv, int &outX, int &outY);

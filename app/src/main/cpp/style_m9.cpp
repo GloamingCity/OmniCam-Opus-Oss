@@ -218,17 +218,23 @@ public:
         if (!awb || !sceneLensProfile(key.lens, src)) return nullptr;
         const leicawb::Profile m9 = leicaProfile(leicawb::kM9Cm1, leicawb::kM9Cm2, look->fm1, look->fm2, look->t1, look->t2, int(look->hue),
                                                  int(look->sat), look->hs1, look->hs2);
-        // White balance: 0 the frame's own white; 1 the M9 daylight preset; 2 the M9's own AWB, a plane point computed from the same
-        // sensor RGB in capture (leica_capture.cpp) or preview (leica_preview_gl.cpp), until it has one the frame's own white. The
-        // bridge always takes the scene light, the frame's own white; the mode only chooses the M9 gain.
-        const int wb = int(std::lround(style::param(key, "wb", 0.0f, 0.0f, 2.0f)));
+        // White balance: 0 the frame's own white; 1 M9 firmware preset (wb_preset); 2 M9 AWB (leica_capture.cpp /
+        // leica_preview_gl.cpp); 3 M9 firmware 63-step Kelvin (wb_kelvin). The bridge always takes the scene light; the mode
+        // only chooses the M9 gain.
+        const int wb = int(std::lround(style::param(key, "wb", 0.0f, 0.0f, 3.0f)));
         leicawb::Vec3 neutral;
         if (!leicaFrameNeutral(key, neutral)) return nullptr;
-        leicawb::M9Result white = leicawb::m9Camera(src, m9, *awb, neutral);
-        int x = 0, y = 0;
-        if (wb == 1 || (wb == 2 && leicaAwbPoint(key, x, y))) {
-            if (wb == 1) awb->preset(0, x, y);
-            white.gain = awb->gainAt(x, y);
+        leicawb::M9Result white;
+        if (wb == 1) {
+            const int preset = int(std::lround(style::param(key, "wb_preset", 0.0f, 0.0f, 6.0f)));
+            white = leicawb::m9Preset(src, *awb, neutral, preset);
+        } else if (wb == 3) {
+            const double kelvin = style::param(key, "wb_kelvin", 5200.0f, 2000.0f, 13100.0f);
+            white = leicawb::m9Kelvin(src, *awb, neutral, kelvin);
+        } else {
+            white = leicawb::m9Camera(src, m9, *awb, neutral);
+            int x = 0, y = 0;
+            if (wb == 2 && leicaAwbPoint(key, x, y)) white.gain = awb->gainAt(x, y);
         }
         // The M9's exposure (AnyCam): its raw in [0, 1] of 14 bits.
         if (!renderer->toM9.prepare(key, grey, m9, white.white, white.gain, leicaExposure(key, kM9BaselineEv))) return nullptr;

@@ -285,6 +285,13 @@ double kelvinStep(int i) {   // 2000..5000 step 100, 5200..8000 step 200, 8300..
     if (i <= 45) return 5200.0 + 200.0 * (i - 31);
     return 8300.0 + 300.0 * (i - 46);
 }
+void interpolateKelvin(double k, int &i, double &t) {
+    const double kc = std::min(std::max(k, 2000.0), 13100.0);
+    i = 0;
+    while (i < 61 && kelvinStep(i + 1) < kc) i++;
+    const double a = kelvinStep(i), b = kelvinStep(i + 1);
+    t = kc <= a ? 0.0 : (kc - a) / (b - a);
+}
 void refQ13(const M9Body &body, int64_t &r0, int64_t &b0, int64_t &r1, int64_t &b1) {
     const int64_t g0 = body.ref[2] + body.ref[3], g1 = body.ref[6] + body.ref[7];
     r0 = floorDiv(shl(body.ref[0], 13), g0);
@@ -354,11 +361,9 @@ void M9Awb::preset(int index, int &x, int &y) const {
 }
 
 void M9Awb::kelvin(double k, int &x, int &y) const {
-    const double kc = std::min(std::max(k, 2000.0), 13100.0);
     int i = 0;
-    while (i < 61 && kelvinStep(i + 1) < kc) i++;
-    const double a = kelvinStep(i), b = kelvinStep(i + 1);
-    const double t = kc <= a ? 0.0 : (kc - a) / (b - a);
+    double t = 0.0;
+    interpolateKelvin(k, i, t);
     x = int(std::nearbyint(kelvinX_[i] + (kelvinX_[i + 1] - kelvinX_[i]) * t));
     y = int(std::nearbyint(kelvinY_[i] + (kelvinY_[i + 1] - kelvinY_[i]) * t));
 }
@@ -690,6 +695,14 @@ void M240Awb::preset(int index, int &x, int &y) const {
     x = presets_[index][0], y = presets_[index][1];
 }
 
+void M240Awb::kelvin(double k, int &x, int &y) const {
+    int i = 0;
+    double t = 0.0;
+    interpolateKelvin(k, i, t);
+    x = int(std::nearbyint(kelvin_[i][0] + (kelvin_[i + 1][0] - kelvin_[i][0]) * t));
+    y = int(std::nearbyint(kelvin_[i][1] + (kelvin_[i + 1][1] - kelvin_[i][1]) * t));
+}
+
 void M240Awb::run(const uint32_t *blocks, int bv, int gains[3], int &ox, int &oy) const {
     const int64_t R0 = calib_[0], Gr0 = calib_[1], Gb0 = calib_[2], B0 = calib_[3], R1 = calib_[4], Gr1 = calib_[5], Gb1 = calib_[6], B1 = calib_[7];
     const int64_t x0 = axis_[0], x1 = axis_[1], y0 = axis_[2], y1 = axis_[3];
@@ -833,6 +846,297 @@ M240Result m240Wb(const Profile &src, const Profile &adobe, const Vec3 &srcNeutr
     r.whiteScene = src.whiteOfNeutral(srcNeutral, &r.cctScene);
     const Vec3 n = adobe.neutralOfWhite(cct <= 0 ? r.whiteScene : whiteFromCctDuv(cct, duv));
     r.gain = {1.0 / n[0], 1.0 / n[1], 1.0 / n[2]};
+    return r;
+}
+
+namespace {
+M240Result m240GainAtPoint(const Profile &src, const M240Awb &awb, const Vec3 &srcNeutral, int x, int y) {
+    M240Result r;
+    r.whiteScene = src.whiteOfNeutral(srcNeutral, &r.cctScene);
+    int g[3]{};
+    awb.gainsAt(x, y, g);
+    if (g[0] > 0 && g[2] > 0) r.gain = {g[0] / 256.0, 1.0, g[2] / 256.0};
+    return r;
+}
+}  // namespace
+
+M240Result m240Preset(const Profile &src, const M240Awb &awb, const Vec3 &srcNeutral, int preset) {
+    int x = 0, y = 0;
+    awb.preset(preset, x, y);
+    return m240GainAtPoint(src, awb, srcNeutral, x, y);
+}
+
+M240Result m240Kelvin(const Profile &src, const M240Awb &awb, const Vec3 &srcNeutral, double kelvin) {
+    int x = 0, y = 0;
+    awb.kelvin(kelvin, x, y);
+    return m240GainAtPoint(src, awb, srcNeutral, x, y);
+}
+
+// ---------------------------------------------------------------- M10-R AWB (CA9 40.26.35.51)
+bool M10rAwb::load(const std::vector<uint8_t> &b) {
+    size_t at = 8;
+    if (b.size() != 40672 || std::memcmp(b.data(), "M10RAWB1", 8) != 0) return false;
+    auto take = [&](void *dst, size_t n) {
+        if (at + n > b.size()) return false;
+        std::memcpy(dst, b.data() + at, n);
+        at += n;
+        return true;
+    };
+    zoneLut_.resize(200 * 200);
+    const bool ok = take(axis_, 8) && take(pct_, 6) && take(bvDiff_, 12) && take(z1_, 6) &&
+                    take(defX_, 34) && take(defY_, 34) && take(bvCurves_, 256) &&
+                    take(presets_, 32) && take(kelvin_, 252) && take(thresh_, 8) && take(calib_, 16) &&
+                    take(zoneLut_.data(), zoneLut_.size()) && at == b.size();
+    if (!ok) return false;
+    const int64_t gH = int64_t(calib_[1]) + calib_[2];
+    const int64_t gL = int64_t(calib_[5]) + calib_[6];
+    if (gH <= 0 || gL <= 0) return false;
+    sb_ = int(tdiv(int64_t(calib_[3]) << 13, gH));
+    r8_ = int(tdiv(int64_t(calib_[0]) << 13, gH));
+    sl_ = int(tdiv(int64_t(calib_[7]) << 13, gL));
+    r5_ = int(tdiv(int64_t(calib_[4]) << 13, gL));
+    return sb_ != sl_ && r8_ != r5_;
+}
+
+void M10rAwb::gainsAt(int fx, int fy, int g[3]) const {
+    const int64_t x0 = axis_[0], x1 = axis_[1], y0 = axis_[2], y1 = axis_[3];
+    const int64_t dxg = x0 != x1 ? tdiv(int64_t(sb_ - sl_) << 2, x0 - x1) : 0;
+    const int64_t dyg = y0 != y1 ? tdiv(int64_t(r8_ - r5_) << 2, y0 - y1) : 0;
+    const int64_t rx = shr((int64_t(fx) - x1) * dxg + (int64_t(sl_) << 2), 6);
+    const int64_t by = shr((int64_t(fy) - y1) * dyg + (int64_t(r5_) << 2), 6);
+    g[0] = rx <= 0 ? 0 : int(std::min<int64_t>(2000, tdiv(0x10000, rx)));
+    g[1] = 256;
+    g[2] = by <= 0 ? 0 : int(std::min<int64_t>(2000, tdiv(0x10000, by)));
+}
+
+void M10rAwb::preset(int index, int &x, int &y) const {
+    index = std::min(std::max(index, 0), 7);
+    x = presets_[index][0], y = presets_[index][1];
+}
+
+void M10rAwb::kelvin(double k, int &x, int &y) const {
+    int i = 0;
+    double t = 0.0;
+    interpolateKelvin(k, i, t);
+    x = int(std::nearbyint(kelvin_[i][0] + (kelvin_[i + 1][0] - kelvin_[i][0]) * t));
+    y = int(std::nearbyint(kelvin_[i][1] + (kelvin_[i + 1][1] - kelvin_[i][1]) * t));
+}
+
+int M10rAwb::bvWeight(int cid, int extBv) const {
+    const int64_t wPos = bvCurves_[cid][0], b1 = bvCurves_[cid][1], b2 = bvCurves_[cid][2], b3 = bvCurves_[cid][3],
+                  b4 = bvCurves_[cid][4], b5 = bvCurves_[cid][5], b6 = bvCurves_[cid][6], wNeg = bvCurves_[cid][7];
+    int64_t r = 0;
+    if (b1 >= extBv) r = 0;
+    else if (extBv < b2) r = tdiv((extBv - b1) * wPos, b2 - b1);
+    else if (extBv <= b3) r = wPos;
+    else if (extBv <= b4) r = wPos + (b3 - extBv) * tdiv(wPos, b4 - b3);
+    else if (extBv <= b5) r = 0;
+    else if (extBv <= b6) r = tdiv((extBv - b5) * wNeg, b6 - b5);
+    else r = wNeg;
+    return int(shr(r, 8));
+}
+
+void M10rAwb::bvDiffWeights(int extBv, int &dwSmall, int &dwDiffNeg) const {
+    const int64_t b1 = bvDiff_[0], b2 = bvDiff_[1], b3 = bvDiff_[2], b4 = bvDiff_[3], wPos = bvDiff_[4], wNeg = bvDiff_[5];
+    const int diff = int(int16_t(uint16_t(extBv & 0xFFFF)));
+    int64_t v = 0;
+    if (b1 >= diff) v = wNeg;
+    else if (diff < b2) v = tdiv((b1 - diff) * wNeg, b2 - b1) + wNeg;
+    else if (b3 >= diff) v = 0;
+    else if (diff >= b4) v = wPos;
+    else v = tdiv((diff - b3) * wPos, b4 - b3);
+    if (extBv < -80) v = 0;
+    else if (extBv < 0) v = tdiv(extBv + 80, 80) * v;
+    dwDiffNeg = v < 0 ? int(v) : 0;
+    dwSmall = int(tdiv(-v, 25));
+}
+
+int M10rAwb::pctWeight(int p) const {
+    if (pct_[0] <= pct_[1] || p > 100) return 0;
+    int64_t v = 0;
+    if (p <= pct_[2]) v = tdiv(int64_t(pct_[1]) * p, pct_[2]);
+    else v = pct_[1] + shr((p - pct_[2]) * tdiv(int64_t(pct_[0] - pct_[1]) << 8, 100 - pct_[2]), 8);
+    return int(std::max<int64_t>(0, v));
+}
+
+void M10rAwb::run(const uint16_t *rgb, int extBv, int gains[3], int &ox, int &oy, int mode) const {
+    const int64_t lo = mode == 2 ? thresh_[2] : thresh_[0];
+    const int64_t hi = mode == 2 ? thresh_[3] : thresh_[1];
+    const int64_t x0 = axis_[0], x1 = axis_[1], y0 = axis_[2], y1 = axis_[3];
+    const int64_t dx = tdiv((x0 - x1) << 12, sb_ - sl_);
+    const int64_t dy = tdiv((y0 - y1) << 12, r8_ - r5_);
+
+    int64_t accX[17] = {}, accY[17] = {}, accN[17] = {};
+    for (int i = 0; i < 4096; i++) {
+        const int64_t r = rgb[3 * i], g = rgb[3 * i + 1], b = rgb[3 * i + 2];
+        if (r < lo || g < lo || b < lo || r > hi || g > hi || b > hi) continue;
+        const int64_t gv = g * 2;
+        const int64_t rq = gv != 0 ? (r << 13) / gv : 0;
+        const int64_t bq = gv != 0 ? (b << 13) / gv : 0;
+        const int64_t bx = x1 + shr((rq - sl_) * dx, 12);
+        const int64_t by = y1 + shr((bq - r5_) * dy, 12);
+        const int64_t ix = shr(bx * 0x6667, 17);
+        const int64_t iy = shr(by * 0x6667, 17);
+        const int z = (ix >= 0 && ix < 200 && iy >= 0 && iy < 200) ? zoneLut_[size_t(iy * 200 + ix)] : 1;
+        const int s = (z >= 2 && z <= 16) ? z : 1;
+        accX[s] += bx, accY[s] += by, accN[s]++;
+    }
+
+    int64_t meanX[17] = {}, meanY[17] = {};
+    for (int k = 1; k <= 16; k++) {
+        const int64_t mx = accN[k] > 9 ? tdiv(accX[k], accN[k]) : defX_[k];
+        const int64_t my = accN[k] > 9 ? tdiv(accY[k], accN[k]) : defY_[k];
+        if (k == 1) meanX[k] = mx, meanY[k] = my;
+        else if (k == 5 || k == 6 || k == 9) meanX[k] = defX_[k], meanY[k] = defY_[k];
+        else if (k == 11) meanX[k] = tdiv(mx + 3 * defX_[k], 4), meanY[k] = tdiv(my + 3 * defY_[k], 4);
+        else if (k == 2) meanX[k] = tdiv(2 * mx + defX_[k], 3), meanY[k] = tdiv(2 * my + defY_[k], 3);
+        else if (k == 3) meanX[k] = tdiv(2 * mx + 3 * defX_[k], 5), meanY[k] = tdiv(2 * my + 3 * defY_[k], 5);
+        else meanX[k] = tdiv(mx + defX_[k], 2), meanY[k] = tdiv(my + defY_[k], 2);
+    }
+
+    int64_t tot = 0;
+    for (int k = 1; k <= 16; k++) tot += accN[k];
+    int pct[17] = {};
+    if (tot > 0)
+        for (int k = 1; k <= 16; k++) pct[k] = int(tdiv(accN[k] * 100, tot));
+
+    const int fw2 = bvWeight(0, extBv), fw3 = bvWeight(1, extBv), fw5 = bvWeight(2, extBv), fw8 = bvWeight(4, extBv),
+              fw9 = bvWeight(7, extBv), fw10 = bvWeight(6, extBv), fw11_16 = bvWeight(5, extBv);
+    int dwSmall = 0, dwDiffNeg = 0;
+    bvDiffWeights(extBv, dwSmall, dwDiffNeg);
+
+    int pw[17] = {};
+    for (int k = 2; k <= 16; k++) pw[k] = pctWeight(pct[k]) * ((k == 5 || k == 6) ? 2 : 1);
+
+    const int lowSum = pct[2] + pct[3] + pct[4] + pct[5];
+    int inh2 = 0, inh3 = 0, inh5 = 0, inh8 = 0, inh9 = 0, inh10 = 0, inh11_16[6] = {};
+    if (lowSum <= 10) {
+        const float t = 1.0f - float(lowSum) / 10.0f;
+        inh5 = -int(float(fw5) * t);
+        inh3 = int(double(float(-(fw3 + dwSmall)) * t) * 0.9);
+        inh2 = int(double(float(-(fw2 + dwSmall)) * t) * 0.9);
+    } else if (fw5 < 0) {
+        inh5 = fw5;
+    }
+
+    if (lowSum > 30) {
+        inh8 = -(fw8 + pw[8]);
+        inh9 = -(fw9 + pw[9]);
+        inh10 = -(fw10 + pw[10]);
+        for (int i = 0; i < 6; i++) {
+            const int d = (11 + i != 14) ? dwDiffNeg : 0;
+            inh11_16[i] = -(fw11_16 + pw[11 + i] + d);
+        }
+    } else if (lowSum >= 20) {
+        const float f = (float(lowSum) - 10.0f) / 20.0f;
+        inh8 = int(float(-(fw8 + pw[8])) * f);
+        inh9 = int(float(-(fw9 + pw[9])) * f);
+        inh10 = int(float(-(fw10 + pw[10])) * f);
+        for (int i = 0; i < 6; i++) {
+            const int d = (11 + i != 14) ? dwDiffNeg : 0;
+            inh11_16[i] = int(float(-(fw11_16 + pw[11 + i] + d)) * f);
+        }
+    } else {
+        if (pct[8] < 8) inh8 = int(float(-fw8) * (1.0f - float(pct[8]) * 0.125f));
+        if (pct[9] < 8) inh9 = int(float(-fw9) * (1.0f - float(pct[9]) * 0.125f));
+        if (pct[10] < 8) inh10 = int(float(-fw10) * (1.0f - float(pct[10]) * 0.125f));
+        for (int i = 0; i < 6; i++)
+            if (pct[11 + i] < 15) inh11_16[i] = int(float(-fw11_16) * (1.0f - float(pct[11 + i]) / 15.0f));
+    }
+    auto clampInh = [](int &v) { if (v > 0) v = 0; };
+    clampInh(inh2), clampInh(inh3), clampInh(inh5), clampInh(inh8), clampInh(inh9), clampInh(inh10);
+    for (int &v : inh11_16) clampInh(v);
+
+    const int kZones[12] = {2, 3, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const int64_t W[12] = {
+        std::max(0, fw2 + pw[2] + inh2 + dwSmall),
+        std::max(0, fw3 + pw[3] + inh3 + dwSmall),
+        std::max(0, fw5 + pw[5] + inh5),
+        std::max(0, fw8 + pw[8] + inh8),
+        std::max(0, fw9 + pw[9] + inh9),
+        std::max(0, fw10 + pw[10] + inh10),
+        std::max(0, fw11_16 + pw[11] + inh11_16[0] + dwDiffNeg),
+        std::max(0, fw11_16 + pw[12] + inh11_16[1] + dwDiffNeg),
+        std::max(0, fw11_16 + pw[13] + inh11_16[2] + dwDiffNeg),
+        std::max(0, fw11_16 + pw[14] + inh11_16[3]),
+        std::max(0, fw11_16 + pw[15] + inh11_16[4] + dwDiffNeg),
+        std::max(0, fw11_16 + pw[16] + inh11_16[5] + dwDiffNeg),
+    };
+    int64_t wsum = 0, sumX = 0, sumY = 0;
+    for (int i = 0; i < 12; i++) wsum += W[i], sumX += meanX[kZones[i]] * W[i], sumY += meanY[kZones[i]] * W[i];
+    const int64_t wx = (tot == 0 || wsum <= 2) ? defX_[2] : tdiv(sumX, wsum);
+    const int64_t wy = (tot == 0 || wsum <= 2) ? defY_[2] : tdiv(sumY, wsum);
+
+    const int64_t denom1 = tot + accN[1];
+    const int64_t pct1 = (accN[1] != 0 && denom1 != 0) ? tdiv(accN[1] * 100, denom1) : 0;
+    int64_t w1 = 0;
+    if (pct1 < z1_[0]) w1 = 0;
+    else if (pct1 > z1_[1]) w1 = z1_[2];
+    else {
+        const int64_t slope = z1_[1] != z1_[0] ? tdiv(int64_t(z1_[2]) << 8, z1_[1] - z1_[0]) : 0;
+        w1 = shr((pct1 - z1_[0]) * slope, 8);
+    }
+    ox = int(tdiv(meanX[1] * w1 + wx * (100 - w1), 100));
+    oy = int(tdiv(meanY[1] * w1 + wy * (100 - w1), 100));
+    gainsAt(ox, oy, gains);
+}
+
+M10rResult m10rGainAtPoint(const Profile &src, const M10rFirmware &fw, const M10rAwb &awb, const Vec3 &srcNeutral, int x, int y) {
+    M10rResult r;
+    r.whiteScene = src.whiteOfNeutral(srcNeutral, &r.cctScene);
+    int g[3]{};
+    awb.gainsAt(x, y, g);
+    if (g[0] > 0 && g[2] > 0) {
+        r.gain = {g[0] / 256.0, 1.0, g[2] / 256.0};
+        Profile fwp;
+        fwp.cm1 = fw.cmLt, fwp.cm2 = fw.cmHt, fwp.t1 = fw.tLt, fwp.t2 = fw.tHt;
+        r.whiteFw = fwp.whiteOfNeutral({256.0 / g[0], 1.0, 256.0 / g[2]}, &r.cctFw);
+        r.cc0 = m10rCc0(fw, r.whiteFw, r.cctFw);
+    }
+    return r;
+}
+
+M10rResult m10rPreset(const Profile &src, const M10rFirmware &fw, const M10rAwb &awb, const Vec3 &srcNeutral, int preset) {
+    int x = 0, y = 0;
+    awb.preset(preset, x, y);
+    return m10rGainAtPoint(src, fw, awb, srcNeutral, x, y);
+}
+
+M10rResult m10rKelvin(const Profile &src, const M10rFirmware &fw, const M10rAwb &awb, const Vec3 &srcNeutral, double kelvin) {
+    int x = 0, y = 0;
+    awb.kelvin(kelvin, x, y);
+    return m10rGainAtPoint(src, fw, awb, srcNeutral, x, y);
+}
+
+void m10rLattice(int h, int w, int ys[64], int xs[64], int &wy, int &wx) {
+    wy = std::max(1, h / 64);
+    wx = std::max(1, w / 64);
+    for (int i = 0; i < 64; i++) {
+        ys[i] = std::max(0, std::min(h - wy, (i * h) / 64));
+        xs[i] = std::max(0, std::min(w - wx, (i * w) / 64));
+    }
+}
+
+M10rAwbResult m10rAuto(const Profile &src, const Profile &m10r, const M10rFirmware &fw, const M10rAwb &awb, const float *rgb,
+                       const Vec3 &scene, double k, int bv, int hsmRounds) {
+    constexpr double kWhiteLevel = 15000.0, kRawMax = 16383.0;
+    M10rAwbResult r;
+    std::vector<uint16_t> blocks(4096 * 3);
+    const Bridge bridge(src, m10r, scene, k, true, hsmRounds);
+    for (int w = 0; w < 4096; w++) {
+        const Vec3 c = bridge({rgb[3 * w], rgb[3 * w + 1], rgb[3 * w + 2]});
+        for (int ch = 0; ch < 3; ch++)
+            blocks[size_t(3 * w + ch)] = uint16_t(std::clamp(std::nearbyint(c[ch] * kWhiteLevel), 0.0, kRawMax));
+    }
+    awb.run(blocks.data(), bv + 256, r.gains, r.x, r.y, 1);
+    if (r.gains[0] > 0 && r.gains[2] > 0) {
+        r.neutral = {256.0 / r.gains[0], 1.0, 256.0 / r.gains[2]};
+        Profile fwp;
+        fwp.cm1 = fw.cmLt, fwp.cm2 = fw.cmHt, fwp.t1 = fw.tLt, fwp.t2 = fw.tHt;
+        double cctFw = 0;
+        r.white = fwp.whiteOfNeutral(r.neutral, &cctFw);
+        r.cc0 = m10rCc0(fw, r.white, cctFw);
+    }
     return r;
 }
 

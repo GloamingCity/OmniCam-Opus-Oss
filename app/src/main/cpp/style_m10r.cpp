@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <mutex>
 
 #include "leica_frame.h"
 #include "leica_wb.h"
@@ -14,6 +15,18 @@ namespace mastercolor {
 namespace {
 
 using namespace detail;
+
+// The firmware's CA9 AWB parameter block (m10r_awb.bin next to the engine), read once.
+const leicawb::M10rAwb *m10rAwb() {
+    static std::once_flag once;
+    static leicawb::M10rAwb awb;
+    static bool ok = false;
+    std::call_once(once, [] {
+        std::vector<uint8_t> blob;
+        ok = readFile(engineDir() + "/m10r_awb.bin", blob) && awb.load(blob);
+    });
+    return ok ? &awb : nullptr;
+}
 
 
 constexpr size_t kToneLen = 10240;
@@ -132,15 +145,33 @@ public:
         if (!sceneLensProfile(key.lens, src) || !leicaFrameNeutral(key, neutral)) return nullptr;
         const leicawb::Profile adobe = leicaProfile(leicawb::kM10rCm1, leicawb::kM10rCm2, look->fm1, look->fm2, look->dcpT1, look->dcpT2,
                                                     int(look->hue), int(look->sat), look->hs1, look->hs2);
-        // The frame's own white meets the M10-R Adobe Standard ColorMatrix, which gives the white-balance gain; the firmware's own CM_LT /
-        // CM_HT turn that gain back into the white and CCT the camera itself would see (about 280 K off the Adobe scale), and those drive
-        // the dynamic CA9 CC0 (AnyCam anycam/engines/m10r.py solve_wb, --wb camera).
+        // White balance: 0 the frame's own white; 1 M10-R firmware preset (wb_preset); 2 M10-R CA9 AWB (leica_capture.cpp /
+        // preview); 3 M10-R firmware 63-step Kelvin (wb_kelvin). The bridge always takes the scene light (frame's white),
+        // while the mode picks M10-R camera WB gain and dynamic CA9 CC0.
         leicawb::M10rFirmware fw;
         fw.cmLt = look->cmLt, fw.cmHt = look->cmHt, fw.xyzToPro = look->xyzToPro, fw.tLt = look->tLt, fw.tHt = look->tHt;
-        const leicawb::M10rResult wb = leicawb::m10rWb(src, adobe, fw, neutral);
-        renderer->cc0 = wb.cc0;
+        const int wb = int(std::lround(style::param(key, "wb", 0.0f, 0.0f, 3.0f)));
+        leicawb::M10rResult wbRes;
+        if (wb == 1 || wb == 3) {
+            const leicawb::M10rAwb *awb = m10rAwb();
+            if (!awb) return nullptr;
+            wbRes = wb == 1
+                ? leicawb::m10rPreset(src, fw, *awb, neutral, int(std::lround(style::param(key, "wb_preset", 0.0f, 0.0f, 6.0f))))
+                : leicawb::m10rKelvin(src, fw, *awb, neutral, style::param(key, "wb_kelvin", 5200.0f, 2000.0f, 13100.0f));
+            if (!(wbRes.gain[0] > 0 && wbRes.gain[2] > 0)) return nullptr;
+        } else {
+            wbRes = leicawb::m10rWb(src, adobe, fw, neutral);
+            int x = 0, y = 0;
+            if (wb == 2 && leicaAwbPoint(key, x, y)) {
+                const leicawb::M10rAwb *awb = m10rAwb();
+                if (!awb) return nullptr;
+                wbRes = leicawb::m10rGainAtPoint(src, fw, *awb, neutral, x, y);
+                if (!(wbRes.gain[0] > 0 && wbRes.gain[2] > 0)) return nullptr;
+            }
+        }
+        renderer->cc0 = wbRes.cc0;
         // The M10-R's exposure (AnyCam): its raw in 14-bit codes of the white level 15000.
-        if (!renderer->toM10r.prepare(key, grey, adobe, wb.whiteScene, wb.gain, leicaExposure(key, kM10rBaselineEv) * 15000.0)) return nullptr;
+        if (!renderer->toM10r.prepare(key, grey, adobe, wbRes.whiteScene, wbRes.gain, leicaExposure(key, kM10rBaselineEv) * 15000.0)) return nullptr;
         renderer->srgbToP3 = mul(inv(kP3ToXyz), kSrgbToXyz);
 
         const int contrast = std::min(std::max(int(std::lround(style::param(key, "contrast", 0.0f, -1.0f, 1.0f))), -1), 1) + 1;

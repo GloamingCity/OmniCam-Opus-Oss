@@ -21,6 +21,11 @@ using namespace detail;
 
 constexpr double kHdrMaxGain = 10000.0 / 203.0;
 constexpr double kGammaHass = 563.0 / 256.0;
+// Phocus CColorCorrect (0x180a0c7b0 / 0x180a0d9b0): near-neutral & shadow desaturation on HasselbladRGB [0, kHdrMaxGain].
+constexpr double kCcGrayLow = 0.005;
+constexpr double kCcGrayHigh = 0.07;
+constexpr double kCcDarkDrop = 0.123;
+constexpr double kCcDarkLumaLimit = 15500.0 / 65535.0;
 constexpr uint32_t kFlagCompandingGamma = 1u << 0;
 constexpr uint32_t kFlagIsReproduction = 1u << 1;
 constexpr uint32_t kFlagHighlightStrength = 1u << 2;
@@ -305,6 +310,8 @@ struct Plan {
 void renderPlan(const Plan &p, const Vec3 &x2dWbScaled, bool hdrFull, float out[3]) {
     const EngineData &d = *p.d;
     Vec3 hass = xform(p.camToHass, x2dWbScaled);
+    // Phocus feeds CColorCorrect 16-bit unsigned HasselbladRGB [0..65535] -> [0..kHdrMaxGain].
+    for (double &c : hass) c = std::clamp(c, 0.0, kHdrMaxGain);
     Vec3 ycc = xform(p.rgbToYcc, hass);
     if (ycc[0] > 1e-6) {
         double px = std::clamp(d.divFactor * ycc[1] / ycc[0] - d.cbStart, 0.0, double(d.gw - 1));
@@ -320,12 +327,22 @@ void renderPlan(const Plan &p, const Vec3 &x2dWbScaled, bool hdrFull, float out[
             double r1 = at(y0 + 1, x0, c) * (1.0 - fx) + at(y0 + 1, x0 + 1, c) * fx;
             mapped[c] = r0 * (1.0 - fy) + r1 * fy;
         }
-        hass = xform(p.yccToRgb, {ycc[0], mapped[0] * ycc[0] / d.divFactor, mapped[1] * ycc[0] / d.divFactor});
+        double mean = (hass[0] + hass[1] + hass[2]) / 3.0;
+        double sat = mean > 1e-12
+            ? std::max({std::abs(hass[0] - mean), std::abs(hass[1] - mean), std::abs(hass[2] - mean)}) / mean
+            : 0.0;
+        double grayW = sat < kCcGrayHigh ? (sat - kCcGrayLow) / (kCcGrayHigh - kCcGrayLow) : 1.0;
+        double tDark = std::max(1.0 - ycc[0] / kCcDarkLumaLimit, 0.0);
+        double darkW = 1.0 - kCcDarkDrop * tDark * tDark;
+        double w = std::max(0.0, std::min(grayW, darkW));
+        double chromaScale = ycc[0] * w / d.divFactor;
+        hass = xform(p.yccToRgb, {ycc[0], mapped[0] * chromaScale, mapped[1] * chromaScale});
+        for (double &c : hass) c = std::clamp(c, 0.0, kHdrMaxGain);
     }
     const double limit = hdrRgbLimit();
     Vec3 perc{};
     for (int c = 0; c < 3; ++c) {
-        double hdrNorm = eval1d(*p.hdrFilm, std::max(hass[c], 0.0) / kHdrMaxGain);
+        double hdrNorm = eval1d(*p.hdrFilm, hass[c] / kHdrMaxGain);
         perc[c] = std::clamp(fwdLStar(hdrNorm * kHdrMaxGain) / limit, 0.0, 1.0);
     }
     if (p.gradation || p.gamma != 1.0 || p.contrast != 0.0) {

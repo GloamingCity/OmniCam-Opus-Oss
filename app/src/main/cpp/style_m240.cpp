@@ -144,23 +144,34 @@ public:
         if (!sceneLensProfile(key.lens, src)) return nullptr;
         const leicawb::Profile m240 = leicaProfile(leicawb::kM240Cm1, leicawb::kM240Cm2, look->fm1, look->fm2, look->t1, look->t2,
                                                    int(look->hue), int(look->sat), look->hs1, look->hs2);
-        // White balance: 0 the frame's own white; 2 the M240's own AWB, a plane point computed from the same sensor RGB in capture
-        // (leica_capture.cpp) or preview, until it has one the frame's own white. The bridge always takes the scene light, the frame's
-        // own white; the mode only chooses the M240 gain.
+        // White balance: 0 the frame's own white; 1 M240 firmware preset (wb_preset); 2 M240 AWB (leica_capture.cpp /
+        // preview); 3 M240 firmware 63-step Kelvin (wb_kelvin). The bridge always takes the scene light, the frame's own white;
+        // the mode only chooses the M240 gain.
         leicawb::Vec3 neutral;
         if (!leicaFrameNeutral(key, neutral)) return nullptr;
-        const leicawb::M240Result frame = leicawb::m240Wb(src, m240, neutral);
-        const leicawb::Vec3 white = frame.whiteScene;
-        leicawb::Vec3 gain = frame.gain;
-        int x = 0, y = 0;
-        if (std::lround(style::param(key, "wb", 0.0f, 0.0f, 2.0f)) == 2 && leicaAwbPoint(key, x, y)) {
+        const int wb = int(std::lround(style::param(key, "wb", 0.0f, 0.0f, 3.0f)));
+        leicawb::M240Result frame;
+        if (wb == 1 || wb == 3) {
             const leicawb::M240Awb *awb = m240Awb();
             if (!awb) return nullptr;
-            int g[3];
-            awb->gainsAt(x, y, g);
-            if (g[0] <= 0 || g[2] <= 0) return nullptr;
-            gain = {g[0] / 256.0, 1.0, g[2] / 256.0};
+            frame = wb == 1
+                ? leicawb::m240Preset(src, *awb, neutral, int(std::lround(style::param(key, "wb_preset", 0.0f, 0.0f, 7.0f))))
+                : leicawb::m240Kelvin(src, *awb, neutral, style::param(key, "wb_kelvin", 5200.0f, 2000.0f, 13100.0f));
+            if (!(frame.gain[0] > 0 && frame.gain[2] > 0)) return nullptr;
+        } else {
+            frame = leicawb::m240Wb(src, m240, neutral);
+            int x = 0, y = 0;
+            if (wb == 2 && leicaAwbPoint(key, x, y)) {
+                const leicawb::M240Awb *awb = m240Awb();
+                if (!awb) return nullptr;
+                int g[3];
+                awb->gainsAt(x, y, g);
+                if (g[0] <= 0 || g[2] <= 0) return nullptr;
+                frame.gain = {g[0] / 256.0, 1.0, g[2] / 256.0};
+            }
         }
+        const leicawb::Vec3 white = frame.whiteScene;
+        const leicawb::Vec3 gain = frame.gain;
         // The M240's exposure (AnyCam): its raw in 12-bit codes, the 14-bit white level 15000 shifted into the colorcomp scale.
         if (!renderer->toM240.prepare(key, grey, m240, white, gain, leicaExposure(key, kM240BaselineEv) * (15000.0 / 4.0))) return nullptr;
         renderer->srgbToP3 = mul(inv(kP3ToXyz), kSrgbToXyz);
