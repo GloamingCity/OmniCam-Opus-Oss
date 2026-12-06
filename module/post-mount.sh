@@ -71,6 +71,7 @@ is_nomount_active() {
 bind_library() {
     NAME=$1
     LABEL=${2:-u:object_r:same_process_hal_file:s0}
+    TYPE=${LABEL#*:}; TYPE=${TYPE#*:}; TYPE=${TYPE%%:*}
     SOURCE="$ODM_ROOT/lib64/$NAME"
     TARGET="/odm/lib64/$NAME"
     if [ ! -f "$SOURCE" ] || [ ! -f "$TARGET" ]; then
@@ -80,9 +81,18 @@ bind_library() {
     chown root:root "$SOURCE"
     chmod 0644 "$SOURCE"
     chcon "$LABEL" "$SOURCE" 2>>"$LOG" || true
+    if ! has_label "$SOURCE" "$TYPE"; then
+        log "lib label FAIL $SOURCE ($TYPE)"
+        return 1
+    fi
     if mount --bind "$SOURCE" "$TARGET" >> "$LOG" 2>&1; then
-        log "lib bind ok $TARGET"
-        return 0
+        if has_label "$TARGET" "$TYPE"; then
+            log "lib bind ok $TARGET"
+            return 0
+        fi
+        umount -l "$TARGET" >> "$LOG" 2>&1 || true
+        log "lib target label FAIL $TARGET ($TYPE)"
+        return 1
     fi
     log "lib bind FAIL $TARGET"
     return 1
@@ -92,6 +102,7 @@ bind_file() {
     SOURCE="$1"
     TARGET="$2"
     LABEL=${3:-u:object_r:vendor_configs_file:s0}
+    TYPE=${LABEL#*:}; TYPE=${TYPE#*:}; TYPE=${TYPE%%:*}
     if [ ! -f "$SOURCE" ] || [ ! -f "$TARGET" ]; then
         log "file bind skip $TARGET"
         return 1
@@ -99,11 +110,39 @@ bind_file() {
     chown root:root "$SOURCE"
     chmod 0644 "$SOURCE"
     chcon "$LABEL" "$SOURCE" 2>>"$LOG" || true
+    if ! has_label "$SOURCE" "$TYPE"; then
+        log "file label FAIL $SOURCE ($TYPE)"
+        return 1
+    fi
     if mount --bind "$SOURCE" "$TARGET" >> "$LOG" 2>&1; then
-        log "file bind ok $TARGET"
-        return 0
+        if has_label "$TARGET" "$TYPE"; then
+            log "file bind ok $TARGET"
+            return 0
+        fi
+        umount -l "$TARGET" >> "$LOG" 2>&1 || true
+        log "file target label FAIL $TARGET ($TYPE)"
+        return 1
     fi
     log "file bind FAIL $TARGET"
+    return 1
+}
+
+restore_stock_file() {
+    TARGET=$1
+    STOCK_COPY=$2
+    MOD_COPY=$3
+    LABEL=$4
+    TYPE=${LABEL#*:}; TYPE=${TYPE#*:}; TYPE=${TYPE%%:*}
+    if is_nomount_active; then
+        "$NM_BIN" rule del "$TARGET" >> "$LOG" 2>&1 || true
+    fi
+    if [ -f "$TARGET" ] && has_label "$TARGET" "$TYPE" &&
+       { [ ! -f "$MOD_COPY" ] || ! cmp -s "$MOD_COPY" "$TARGET"; }; then
+        return 0
+    fi
+    if [ -f "$STOCK_COPY" ] && bind_file "$STOCK_COPY" "$TARGET" "$LABEL"; then
+        return 0
+    fi
     return 1
 }
 
@@ -132,6 +171,10 @@ bind_merged_dir() {
         cp -a "$EXTRA"/. "$DEST"/
     fi
     label_tree "$DEST"
+    if ! has_label "$DEST" vendor_configs_file; then
+        log "dir label FAIL $DEST"
+        return 1
+    fi
     log "live_count=$(ls "$LIVE" | wc -l) merged_count=$(ls "$DEST" | wc -l)"
     if mount --bind "$DEST" "$TARGET" >> "$LOG" 2>&1; then
         log "dir bind ok $TARGET"
@@ -145,14 +188,9 @@ HWOUT=$ODM_ROOT/etc/camera/CameraHWConfiguration.config
 UILAYER=/odm/lib64/camera.oemlayer.uilayer.so
 UIOUT=$ODM_ROOT/lib64/camera.oemlayer.uilayer.so
 
-# Safety net if dynamic boot-staged files were written after nm module load.
-if is_nomount_active; then
-    if [ -f "$HWOUT" ] && ! cmp -s "$HWOUT" "$HWCFG"; then
-        "$NM_BIN" rule add "$HWCFG" "$HWOUT" >> "$LOG" 2>&1 || true
-    fi
-    if [ -f "$MODDIR/merged/og_ready" ] && [ -f "$UIOUT" ] && ! cmp -s "$UIOUT" "$UILAYER"; then
-        "$NM_BIN" rule add "$UILAYER" "$UIOUT" >> "$LOG" 2>&1 || true
-    fi
+# Safety net if dynamic HW config was written after nm module load (UI layer waits until HW config is verified below).
+if is_nomount_active && [ -f "$HWOUT" ] && ! cmp -s "$HWOUT" "$HWCFG"; then
+    "$NM_BIN" rule add "$HWCFG" "$HWOUT" >> "$LOG" 2>&1 || true
 fi
 
 # 1. /odm/etc static configs, audio, gamma, meishe_lut, and basictone (content + vendor_configs_file label).
@@ -216,6 +254,27 @@ fi
 # both backends present and labeled.
 LIB_OVERLAY=0
 BT_LOWER=$MODDIR/merged/bt_lower
+BT_STOCK=$MODDIR/merged/libBasicTonePhoto.stock
+
+rollback_router() {
+    REASON=$1
+    if [ "$LIB_OVERLAY" = "1" ]; then
+        umount -l /odm/lib64 >> "$LOG" 2>&1 || true
+        umount -l "$BT_LOWER" >> "$LOG" 2>&1 || true
+        LIB_OVERLAY=0
+    fi
+    if cmp -s "$ODM_ROOT/lib64/libBasicTonePhoto.so" /odm/lib64/libBasicTonePhoto.so ||
+       ! has_label /odm/lib64/libBasicTonePhoto.so same_process_hal_file; then
+        restore_stock_file /odm/lib64/libBasicTonePhoto.so "$BT_STOCK" "$ODM_ROOT/lib64/libBasicTonePhoto.so" u:object_r:same_process_hal_file:s0 || true
+    fi
+    if ! cmp -s "$ODM_ROOT/lib64/libBasicTonePhoto.so" /odm/lib64/libBasicTonePhoto.so &&
+       has_label /odm/lib64/libBasicTonePhoto.so same_process_hal_file; then
+        log "basictone router FAIL: $REASON, restored stock libBasicTonePhoto.so"
+    else
+        log "basictone router FAIL: $REASON, stock libBasicTonePhoto.so rollback incomplete"
+    fi
+}
+
 if [ ! -f /odm/lib64/libBasicTonePhotoX9.so ] || [ ! -f /odm/lib64/libBasicTonePhotoX10.so ]; then
     mkdir -p "$BT_LOWER"
     if mount -t tmpfs -o size=4M,mode=0755 ricoh_pop_bt "$BT_LOWER" >> "$LOG" 2>&1; then
@@ -226,6 +285,10 @@ if [ ! -f /odm/lib64/libBasicTonePhotoX9.so ] || [ ! -f /odm/lib64/libBasicToneP
                 chown root:root "$BT_LOWER/$NAME"
                 chmod 0644 "$BT_LOWER/$NAME"
                 chcon u:object_r:same_process_hal_file:s0 "$BT_LOWER/$NAME" 2>>"$LOG" || true
+                if ! has_label "$BT_LOWER/$NAME" same_process_hal_file; then
+                    STAGE_OK=0
+                    break
+                fi
             else
                 STAGE_OK=0
                 break
@@ -253,24 +316,14 @@ if [ -f /odm/lib64/libBasicTonePhotoX9.so ] && [ -f /odm/lib64/libBasicTonePhoto
         if ! cmp -s "$ODM_ROOT/lib64/libBasicTonePhoto.so" /odm/lib64/libBasicTonePhoto.so ||
            ! has_label /odm/lib64/libBasicTonePhoto.so same_process_hal_file; then
             if ! bind_library libBasicTonePhoto.so u:object_r:same_process_hal_file:s0; then
-                if [ "$LIB_OVERLAY" = "1" ]; then
-                    umount -l /odm/lib64 >> "$LOG" 2>&1 || true
-                    umount -l "$BT_LOWER" >> "$LOG" 2>&1 || true
-                    LIB_OVERLAY=0
-                fi
-                log "basictone router FAIL: router bind failed"
+                rollback_router "router bind/label failed"
             fi
         fi
     else
-        if [ "$LIB_OVERLAY" = "1" ]; then
-            umount -l /odm/lib64 >> "$LOG" 2>&1 || true
-            umount -l "$BT_LOWER" >> "$LOG" 2>&1 || true
-            LIB_OVERLAY=0
-        fi
-        log "basictone router FAIL: X9/X10 backend bind/label failed, reverted to stock libBasicTonePhoto.so"
+        rollback_router "X9/X10 backend bind/label failed"
     fi
 else
-    log "basictone router FAIL: missing X9/X10 backends in /odm/lib64 (no metamodule or overlay support), keeping stock libBasicTonePhoto.so"
+    rollback_router "missing X9/X10 backends in /odm/lib64"
 fi
 
 # 3. /odm/lib64/camera ISP tuning binaries (content + vendor_file label).
@@ -292,12 +345,20 @@ for NAME in libAlgoInterface.so libmsnativefilter.so; do
     fi
 done
 
-# Dynamic OpenGate UI layer: mounted only when the live CameraHWConfiguration.config actually carries the OpenGate rows.
+# Dynamic OpenGate UI layer: enabled only after the live CameraHWConfiguration.config is verified to carry
+# the OpenGate rows and vendor_configs_file label; otherwise revoke any metamodule UI redirection.
+OG_SRC=$MODDIR/payload/og/camera.oemlayer.uilayer.so
+UI_STOCK=$MODDIR/merged/camera.oemlayer.uilayer.stock
 if [ -f "$MODDIR/merged/og_ready" ] && [ -f "$UIOUT" ] && [ -f "$HWOUT" ] &&
    cmp -s "$HWOUT" "$HWCFG" && has_label "$HWCFG" vendor_configs_file; then
+    if is_nomount_active && { ! cmp -s "$UIOUT" "$UILAYER" || ! has_label "$UILAYER" vendor_file; }; then
+        "$NM_BIN" rule add "$UILAYER" "$UIOUT" >> "$LOG" 2>&1 || true
+    fi
     if ! cmp -s "$UIOUT" "$UILAYER" || ! has_label "$UILAYER" vendor_file; then
         bind_library camera.oemlayer.uilayer.so u:object_r:vendor_file:s0 || true
     fi
+elif [ -f "$OG_SRC" ] && cmp -s "$OG_SRC" "$UILAYER"; then
+    restore_stock_file "$UILAYER" "$UI_STOCK" "$OG_SRC" u:object_r:vendor_file:s0 || true
 fi
 
 remove_odm_umounts

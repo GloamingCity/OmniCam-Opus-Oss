@@ -52,6 +52,7 @@ mkdir -p "$MODDIR/merged"
 
 HWCFG=/odm/etc/camera/CameraHWConfiguration.config
 HWOUT=$ODM_ROOT/etc/camera/CameraHWConfiguration.config
+OGDIR=$MODDIR/payload/og
 UILAYER=/odm/lib64/camera.oemlayer.uilayer.so
 UIOUT=$ODM_ROOT/lib64/camera.oemlayer.uilayer.so
 
@@ -67,9 +68,11 @@ if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ] || [ -f "$MODDIR/skip_mou
     exit 0
 fi
 
-# Cache the clean stock CameraHWConfiguration.config on cold boot (before metamount.sh overlays /odm),
-# so a userspace soft reboot under OverlayFS / Magic Mount / VFS redirectors still patches from stock.
+# Cache clean stock copies on cold boot (before metamount.sh overlays /odm), so soft reboots and
+# post-mount rollbacks still have the unmodified ROM files.
 HWSTOCK=$MODDIR/merged/CameraHWConfiguration.stock
+BTSTOCK=$MODDIR/merged/libBasicTonePhoto.stock
+UISTOCK=$MODDIR/merged/camera.oemlayer.uilayer.stock
 OVERLAID=$(awk '
     $5 == "/odm" || $5 == "/odm/etc" || $5 == "/odm/etc/camera" || $5 == "/odm/etc/camera/CameraHWConfiguration.config" {
         for (i = 7; i <= NF; i++) {
@@ -86,6 +89,34 @@ if [ -z "$OVERLAID" ] && [ -f "$HWCFG" ] &&
    { [ ! -f "$HWOUT" ] || ! cmp -s "$HWCFG" "$HWOUT"; } &&
    ! grep -q '0x800040' "$HWCFG"; then
     cp -f "$HWCFG" "$HWSTOCK"
+fi
+LIB_OVERLAID=$(awk '
+    $5 == "/odm" || $5 == "/odm/lib64" || $5 == "/odm/lib64/libBasicTonePhoto.so" || $5 == "/odm/lib64/camera.oemlayer.uilayer.so" {
+        for (i = 7; i <= NF; i++) {
+            if ($i == "-") {
+                if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk" || $(i + 2) == "ricoh_pop_x9u" || index($4, "/adb/modules/") > 0 || index($(i + 2), "/loop") > 0) {
+                    print 1
+                }
+                break
+            }
+        }
+    }
+' /proc/self/mountinfo)
+if [ -z "$LIB_OVERLAID" ]; then
+    if [ -f /odm/lib64/libBasicTonePhoto.so ] &&
+       ! cmp -s /odm/lib64/libBasicTonePhoto.so "$ODM_ROOT/lib64/libBasicTonePhoto.so"; then
+        cp -f /odm/lib64/libBasicTonePhoto.so "$BTSTOCK"
+        chown root:root "$BTSTOCK"
+        chmod 0644 "$BTSTOCK"
+        chcon u:object_r:same_process_hal_file:s0 "$BTSTOCK" 2>>"$LOG" || true
+    fi
+    if [ -f "$UILAYER" ] &&
+       { [ ! -f "$OGDIR/camera.oemlayer.uilayer.so" ] || ! cmp -s "$UILAYER" "$OGDIR/camera.oemlayer.uilayer.so"; }; then
+        cp -f "$UILAYER" "$UISTOCK"
+        chown root:root "$UISTOCK"
+        chmod 0644 "$UISTOCK"
+        chcon u:object_r:vendor_file:s0 "$UISTOCK" 2>>"$LOG" || true
+    fi
 fi
 HWBASE=$HWSTOCK
 [ -f "$HWBASE" ] || HWBASE=$HWCFG
@@ -123,7 +154,6 @@ fi
 # (og/shdr_rows.txt).
 # The UI layer is staged into system/odm/lib64 only when og_ready is set, so no key is left without a row.
 # Touch $MODDIR/disable_opengate to skip.
-OGDIR=$MODDIR/payload/og
 HWOG=$MODDIR/merged/CameraHWConfiguration.og
 rm -f "$MODDIR/merged/og_ready"
 if [ -f "$MODDIR/disable_opengate" ]; then
