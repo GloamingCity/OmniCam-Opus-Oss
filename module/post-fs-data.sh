@@ -1,119 +1,72 @@
 #!/system/bin/sh
-# Bind the tested POP camera directories and GR ISP files.
+# Prepare /odm payload permissions, SELinux labels, and dynamic HW / OpenGate configs
+# before the metamodule (NoMount / Hybrid Mount / OverlayFS) mounts or redirects system/odm.
 MODDIR=${0%/*}
 LOG=$MODDIR/bind.log
+NM_BIN=/data/adb/modules/nomount/bin/nm
 set -u
+
+ODM_ROOT=$MODDIR/odm
+if [ ! -d "$ODM_ROOT" ] || [ -L "$ODM_ROOT" ]; then
+    ODM_ROOT=$MODDIR/system/odm
+fi
 
 log() {
     echo "$1" >> "$LOG"
 }
 
-bind_file() {
-    SOURCE="$1"
-    TARGET="$2"
-    chown root:root "$SOURCE"
-    chmod 0644 "$SOURCE"
-    chcon u:object_r:vendor_configs_file:s0 "$SOURCE" 2>/dev/null || true
-    if mount --bind "$SOURCE" "$TARGET" >> "$LOG" 2>&1; then
-        log "file bind ok $TARGET"
-    else
-        log "file bind FAIL $TARGET"
-    fi
-}
-
-label_tree() {
-    DIR=$1
-    chown -R root:root "$DIR"
-    find "$DIR" -type d -exec chmod 0755 {} \;
-    find "$DIR" -type f -exec chmod 0644 {} \;
-    find "$DIR" -exec chcon u:object_r:vendor_configs_file:s0 {} \; 2>>"$LOG" || true
-}
-
-bind_merged_dir() {
-    LIVE=$1
-    EXTRA=$2
-    DEST=$3
-    TARGET=$4
-    log "merge $TARGET from $LIVE"
-    if [ ! -d "$LIVE" ]; then
-        log "missing live $LIVE"
-        return 0
-    fi
-    rm -rf "$DEST"
-    mkdir -p "$DEST"
-    cp -a "$LIVE"/. "$DEST"/
-    if [ -d "$EXTRA" ]; then
-        cp -a "$EXTRA"/. "$DEST"/
-    fi
-    label_tree "$DEST"
-    log "live_count=$(ls "$LIVE" | wc -l) merged_count=$(ls "$DEST" | wc -l)"
-    if mount --bind "$DEST" "$TARGET" >> "$LOG" 2>&1; then
-        log "dir bind ok $TARGET"
-    else
-        log "dir bind FAIL $TARGET"
-    fi
-}
-
 : > "$LOG"
 log "begin"
 
-# Release our configuration and resource binds before rebuilding their sources.
-# Hybrid Mount and post-mount.sh manage the separate /odm/lib64 mount tree.
-for TARGET in $(awk -v root="${MODDIR#/data}/" 'index($4, root) == 1 && index($5, "/odm/etc/") == 1 { print $1, $5 }' /proc/self/mountinfo | sort -rn | cut -d ' ' -f 2); do
+# Release any legacy bind mounts from this module under /odm/ (e.g. hot update / soft reboot).
+for TARGET in $(awk -v root="${MODDIR#/data}/" 'index($4, root) == 1 && index($5, "/odm/") == 1 { print $1, $5 }' /proc/self/mountinfo | sort -rn | cut -d ' ' -f 2); do
     log "release $TARGET"
     umount -l "$TARGET" >> "$LOG" 2>&1 || exit 1
 done
 
-# The payload configs are the stock files of ROM 17.0.1.200 plus this module's edits, bound over whatever
-# the device has.
-for NAME in camera_unit_config camera_unit_feature_config.protobuf oplus_camera_config oplus_camera_algo_switch_config oplus_camera_aps_config oplus_camera_preview_decision_config.json; do
-    bind_file "$MODDIR/payload/$NAME" "/odm/etc/camera/config/$NAME"
-done
-# Forced shutter sound stream at the system volume curve (see tools/patch_audio_volumes.py).
-bind_file "$MODDIR/payload/audio_policy_volumes.xml" /odm/etc/audio/audio_policy_volumes.xml
+rm -rf "$MODDIR/merged/meishe_lut" "$MODDIR/merged/basictone" "$MODDIR/merged/basictone_extra"
+mkdir -p "$MODDIR/merged"
 
-bind_merged_dir /odm/etc/camera/meishe_lut "$MODDIR/payload/meishe_lut" "$MODDIR/merged/meishe_lut" /odm/etc/camera/meishe_lut
+HWCFG=/odm/etc/camera/CameraHWConfiguration.config
+HWOUT=$ODM_ROOT/etc/camera/CameraHWConfiguration.config
+UILAYER=/odm/lib64/camera.oemlayer.uilayer.so
+UIOUT=$ODM_ROOT/lib64/camera.oemlayer.uilayer.so
 
-BT_EXTRA=$MODDIR/merged/basictone_extra
-rm -rf "$BT_EXTRA"
-mkdir -p "$BT_EXTRA/setting_Retro"
-if [ -d "$MODDIR/payload/setting_Retro" ]; then
-    cp -a "$MODDIR/payload/setting_Retro"/. "$BT_EXTRA/setting_Retro"/
+# On soft reboot under NoMount, drop dynamic rules first so $HWCFG reads the stock ROM file.
+if [ -x "$NM_BIN" ] && "$NM_BIN" version >/dev/null 2>&1; then
+    "$NM_BIN" rule del "$HWCFG" >> "$LOG" 2>&1 || true
+    "$NM_BIN" rule del "$UILAYER" >> "$LOG" 2>&1 || true
 fi
-cp -a "$MODDIR/payload/x10_basictone"/. "$BT_EXTRA"/
-bind_merged_dir /odm/etc/camera/basictone "$BT_EXTRA" "$MODDIR/merged/basictone" /odm/etc/camera/basictone
 
-log "polaroid=$(ls -l /odm/etc/camera/meishe_lut/polaroid_sdr.mslut 2>&1)"
-log "host_film=$(ls -l /odm/etc/camera/meishe_lut/fuji-nc.bin 2>&1)"
-log "retro_ini=$(ls -l /odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini 2>&1)"
-log "host_setting=$(ls -d /odm/etc/camera/basictone/setting 2>&1)"
+# Cache the clean stock CameraHWConfiguration.config on cold boot (before metamount.sh overlays /odm),
+# so a userspace soft reboot under OverlayFS still patches from the unmodified stock file.
+HWSTOCK=$MODDIR/merged/CameraHWConfiguration.stock
+OVERLAID=$(awk '
+    $5 == "/odm" || $5 == "/odm/etc" || $5 == "/odm/etc/camera" || $5 == "/odm/etc/camera/CameraHWConfiguration.config" {
+        for (i = 7; i <= NF; i++) {
+            if ($i == "-") {
+                if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk") {
+                    print 1
+                }
+                break
+            }
+        }
+    }
+' /proc/self/mountinfo)
+if [ -z "$OVERLAID" ] && [ -f "$HWCFG" ]; then
+    cp -f "$HWCFG" "$HWSTOCK"
+fi
+HWBASE=$HWSTOCK
+[ -f "$HWBASE" ] || HWBASE=$HWCFG
+HWSRC=$HWBASE
 
-for LENS in main wide tele; do
-    NAME="com.qti.tuned.lighthouse${LENS}.bin"
-    SOURCE="$MODDIR/payload/isp/$NAME"
-    TARGET="/odm/lib64/camera/$NAME"
-    chown root:root "$SOURCE"
-    chmod 0644 "$SOURCE"
-    chcon u:object_r:vendor_file:s0 "$SOURCE" 2>>"$LOG" || true
-    if mount --bind "$SOURCE" "$TARGET" >>"$LOG" 2>&1; then
-        log "isp bind ok $TARGET"
-    else
-        log "isp bind FAIL $TARGET"
-    fi
-done
-for NAME in gamma_preview_sdr_conf.json gamma_quick_sdr_conf.json gamma_preview_hdr_conf.json; do
-    bind_file "$MODDIR/payload/gamma/$NAME" "/odm/etc/camera/$NAME"
-done
 # Pro video ISZ (2x main, 6x tele; O-Log2 too): stock sets the ISO gate of rows 25-40 to 0/0,
 # which DoIzoomStable() can never pass; -1 means "no ISO check", like the normal video rows.
 # Patched from the live file on every boot. Touch $MODDIR/disable_pro_video_isz to skip.
-HWCFG=/odm/etc/camera/CameraHWConfiguration.config
-HWOUT=$MODDIR/merged/CameraHWConfiguration.config
-HWSRC=$HWCFG
-mkdir -p "$MODDIR/merged"
+HWISZ=$MODDIR/merged/CameraHWConfiguration.isz
 if [ -f "$MODDIR/disable_pro_video_isz" ]; then
     log "pro video isz disabled"
-elif [ -f "$HWCFG" ]; then
+elif [ -f "$HWBASE" ]; then
     awk -F';' -v OFS=';' '
         /^\[/ { section = $0 }
         section == "[InsensorZoom]" && match($0, /^[ \t]*iZoomSettins\[[0-9]+\]/) {
@@ -124,18 +77,20 @@ elif [ -f "$HWCFG" ]; then
         }
         { print }
         END { print patched + 0 > "/dev/stderr" }
-    ' "$HWCFG" > "$HWOUT" 2> "$MODDIR/merged/isz_count"
+    ' "$HWBASE" > "$HWISZ" 2> "$MODDIR/merged/isz_count"
     COUNT=$(cat "$MODDIR/merged/isz_count" 2>/dev/null)
     if [ "$COUNT" = "16" ]; then
-        HWSRC=$HWOUT
+        HWSRC=$HWISZ
+        log "pro video isz staged (16 rows)"
     else
         log "pro video isz skipped, patched rows=$COUNT (expected 16)"
     fi
 fi
+
 # OpenGate (ultra wide, main, 3x): private sensor-mode keys of the patched UI layer -> full-frame
 # mode of each lens (og/hw_rows.txt) and SHDR for the physical single-camera sessions
 # (og/shdr_rows.txt).
-# post-mount.sh binds the UI layer only when og_ready exists, so no key is left without a row.
+# The UI layer is staged into system/odm/lib64 only when og_ready is set, so no key is left without a row.
 # Touch $MODDIR/disable_opengate to skip.
 OGDIR=$MODDIR/payload/og
 HWOG=$MODDIR/merged/CameraHWConfiguration.og
@@ -159,13 +114,52 @@ elif [ -f "$HWSRC" ] && ! grep -q '0x800040' "$HWSRC"; then
     if [ "$(cat "$MODDIR/merged/og_count" 2>/dev/null)" = "1 1" ] && [ "$OGROWS" = "12" ] && [ "$SHROWS" = "3" ]; then
         HWSRC=$HWOG
         : > "$MODDIR/merged/og_ready"
+        log "opengate staged (rows=$OGROWS shdr=$SHROWS)"
     else
         log "opengate rows skipped, sections=$(cat "$MODDIR/merged/og_count" 2>/dev/null) rows=$OGROWS shdr=$SHROWS"
     fi
 else
-    log "opengate rows skipped, live config missing or already has them"
+    log "opengate rows skipped, base config missing or already has them"
 fi
-if [ "$HWSRC" != "$HWCFG" ]; then
-    bind_file "$HWSRC" "$HWCFG"
+
+if [ "$HWSRC" != "$HWBASE" ]; then
+    mkdir -p "$ODM_ROOT/etc/camera"
+    cp -f "$HWSRC" "$HWOUT"
+else
+    rm -f "$HWOUT"
 fi
-log "end"
+rm -f "$HWISZ" "$HWOG"
+
+if [ -f "$MODDIR/merged/og_ready" ] && [ -f "$OGDIR/camera.oemlayer.uilayer.so" ]; then
+    mkdir -p "$ODM_ROOT/lib64"
+    cp -f "$OGDIR/camera.oemlayer.uilayer.so" "$UIOUT"
+else
+    rm -f "$UIOUT"
+fi
+
+# Label the entire /odm module tree before metamount.sh runs:
+#   - /odm/etc/**                        -> vendor_configs_file
+#   - /odm/lib64/camera/*.bin            -> vendor_file
+#   - /odm/lib64/camera.oemlayer.uilayer -> vendor_file (loaded by camera HAL)
+#   - /odm/lib64/lib*.so                 -> same_process_hal_file (loaded by camera & gallery apps)
+if [ -d "$ODM_ROOT" ]; then
+    chown -R root:root "$ODM_ROOT"
+    find -H "$ODM_ROOT" -type d -exec chmod 0755 {} +
+    find -H "$ODM_ROOT" -type f -exec chmod 0644 {} +
+    chcon u:object_r:vendor_file:s0 "$ODM_ROOT" 2>>"$LOG" || true
+    if [ -L "$MODDIR/system/odm" ]; then
+        chcon -h u:object_r:vendor_file:s0 "$MODDIR/system/odm" 2>>"$LOG" || true
+    fi
+    if [ -d "$ODM_ROOT/etc" ]; then
+        find -H "$ODM_ROOT/etc" -exec chcon u:object_r:vendor_configs_file:s0 {} + 2>>"$LOG" || true
+    fi
+    if [ -d "$ODM_ROOT/lib64" ]; then
+        find -H "$ODM_ROOT/lib64" -exec chcon u:object_r:vendor_file:s0 {} + 2>>"$LOG" || true
+        for LIB in "$ODM_ROOT/lib64"/lib*.so; do
+            [ -f "$LIB" ] || continue
+            chcon u:object_r:same_process_hal_file:s0 "$LIB" 2>>"$LOG" || true
+        done
+    fi
+fi
+
+log "post-fs-data end"
