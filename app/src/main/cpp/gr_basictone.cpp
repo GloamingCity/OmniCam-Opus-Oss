@@ -40,11 +40,6 @@ bool statRaw(const char *path, struct stat &st) {
     return path && ::syscall(__NR_newfstatat, AT_FDCWD, path, &st, 0) == 0;
 }
 
-bool existsRaw(const char *path) {
-    struct stat st{};
-    return statRaw(path, st);
-}
-
 bool isDirRaw(const char *path) {
     struct stat st{};
     return statRaw(path, st) && S_ISDIR(st.st_mode);
@@ -323,10 +318,23 @@ const char *grRemapPath(const char *path, char *buf, size_t n) {
     if (std::strncmp(rel, "LMTPhotoLut", 11) == 0 || std::strncmp(rel, "SCLut", 5) == 0) return nullptr;
     // GR's own 36 adjustment tables (SC16*, SC32*, CWCM*) come from files/ricoh_gr/lmt (service.sh or GrLmtFiles).
     if (std::strncmp(rel, "SC16", 4) == 0 || std::strncmp(rel, "SC32", 4) == 0 || std::strncmp(rel, "CWCM", 4) == 0) return nullptr;
-    if (existsRaw(path)) return nullptr;
     int written = std::snprintf(buf, n, "%s%s", kHostLmtPrefix, rel);
     if (written <= 0 || static_cast<size_t>(written) >= n) return nullptr;
-    return existsRaw(buf) ? buf : nullptr;
+    struct stat hostSt{};
+    if (!statRaw(buf, hostSt)) return nullptr;
+    // Subdirectories under lmt/ hold stock entries only; always serve read-only directory lookups from ODM
+    // so an interrupted service.sh copy never hides stock files. For regular files, accept the local copy
+    // only when its size matches the intact ODM copy.
+    if (S_ISDIR(hostSt.st_mode)) return buf;
+    struct stat localSt{};
+    if (statRaw(path, localSt)) {
+        if (S_ISREG(hostSt.st_mode)) {
+            if (S_ISREG(localSt.st_mode) && localSt.st_size == hostSt.st_size) return nullptr;
+        } else {
+            return nullptr;
+        }
+    }
+    return buf;
 }
 
 void onLibraryLoadedForGr(HookFunction hook, const char *name, void *handle) {

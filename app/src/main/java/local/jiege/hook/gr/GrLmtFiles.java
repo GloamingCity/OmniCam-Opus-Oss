@@ -68,29 +68,43 @@ final class GrLmtFiles {
 
     private static int extractMissing(File dir) {
         int staged = 0;
-        String modulePath = Symbols.modulePath();
-        try (ZipFile apk = modulePath != null ? new ZipFile(modulePath) : null) {
+        ZipFile apk = null;
+        try {
             byte[] buffer = new byte[16384];
             String suffix = "." + Process.myPid() + "_" + Os.gettid() + ".tmp";
+            boolean apkTried = false;
             for (String prefix : PREFIXES) {
                 long expected = expectedSize(prefix);
                 for (int i = 0; i < 9; i++) {
                     String name = prefix + i;
                     File target = new File(dir, name);
                     if (target.isFile() && target.length() == expected) continue;
-                    if (writeTable(apk, name, expected, target, suffix, buffer)) staged++;
+                    InputStream in = openFromClassLoader(name);
+                    if (in == null) {
+                        if (!apkTried) {
+                            apkTried = true;
+                            apk = openModuleApk();
+                        }
+                        in = openFromApk(apk, name);
+                    }
+                    if (in != null && writeTable(in, expected, target, suffix, buffer)) staged++;
                 }
             }
         } catch (Throwable error) {
             Log.e(TAG, "GR LMT restore failed", error);
+        } finally {
+            if (apk != null) {
+                try {
+                    apk.close();
+                } catch (Throwable ignored) {}
+            }
         }
         return staged;
     }
 
-    private static boolean writeTable(ZipFile apk, String name, long expected, File target, String suffix, byte[] buffer) {
-        File tmp = new File(target.getParentFile(), name + suffix);
-        try (InputStream in = openBundled(apk, name)) {
-            if (in == null) return false;
+    private static boolean writeTable(InputStream source, long expected, File target, String suffix, byte[] buffer) {
+        File tmp = new File(target.getParentFile(), target.getName() + suffix);
+        try (InputStream in = source) {
             long total = 0;
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 for (int n; (n = in.read(buffer)) > 0; ) {
@@ -107,12 +121,30 @@ final class GrLmtFiles {
         }
     }
 
-    private static InputStream openBundled(ZipFile apk, String name) throws Exception {
-        if (apk != null) {
-            ZipEntry entry = apk.getEntry(ASSET_PREFIX + name);
-            if (entry != null) return apk.getInputStream(entry);
-        }
+    private static InputStream openFromClassLoader(String name) {
         ClassLoader loader = GrLmtFiles.class.getClassLoader();
         return loader == null ? null : loader.getResourceAsStream(ASSET_PREFIX + name);
+    }
+
+    private static ZipFile openModuleApk() {
+        String modulePath = Symbols.modulePath();
+        if (modulePath == null) return null;
+        try {
+            return new ZipFile(modulePath);
+        } catch (Throwable error) {
+            Log.e(TAG, "GR LMT module APK unavailable: " + modulePath, error);
+            return null;
+        }
+    }
+
+    private static InputStream openFromApk(ZipFile apk, String name) {
+        if (apk == null) return null;
+        try {
+            ZipEntry entry = apk.getEntry(ASSET_PREFIX + name);
+            return entry == null ? null : apk.getInputStream(entry);
+        } catch (Throwable error) {
+            Log.e(TAG, "GR LMT APK entry unreadable: " + name, error);
+            return null;
+        }
     }
 }
