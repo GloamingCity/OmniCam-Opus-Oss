@@ -25,8 +25,21 @@ log() {
 : > "$LOG"
 log "begin"
 
-# Release any legacy bind mounts from this module under /odm/ (e.g. hot update / soft reboot).
-for TARGET in $(awk -v root="${MODDIR#/data}/" -v full="$MODDIR/" '(index($4, root) == 1 || index($4, full) == 1) && index($5, "/odm/") == 1 { print $1, $5 }' /proc/self/mountinfo | sort -rn | cut -d ' ' -f 2); do
+# Release any legacy bind/overlay mounts from this module under /odm/ (e.g. hot update / soft reboot).
+for TARGET in $(awk -v root="${MODDIR#/data}/" -v full="$MODDIR/" '
+    index($5, "/odm/") == 1 {
+        hit = (index($4, root) == 1 || index($4, full) == 1)
+        if (!hit) {
+            for (i = 7; i <= NF; i++) {
+                if ($i == "-") {
+                    if ($(i + 2) == "ricoh_pop_x9u") hit = 1
+                    break
+                }
+            }
+        }
+        if (hit) print $1, $5
+    }
+' /proc/self/mountinfo | sort -rn | cut -d ' ' -f 2); do
     log "release $TARGET"
     umount -l "$TARGET" >> "$LOG" 2>&1 || exit 1
 done

@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Verify metamodule /odm injection (NoMount / Hybrid Mount / OverlayFS) without redundant bind mounts,
-# and fall back to mount --bind only when no metamodule mounted /odm.
+# and fall back per subtree only when a metamodule missed files or failed to preserve SELinux labels.
 MODDIR=${0%/*}
 LOG=$MODDIR/bind.log
 set -u
@@ -22,6 +22,10 @@ log() {
     echo "$1" >> "$LOG"
 }
 
+has_label() {
+    ls -dZ "$1" 2>/dev/null | grep -q ":$2:"
+}
+
 if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ] || [ -f "$MODDIR/skip_mount" ]; then
     log "post-mount skipped (disabled or skip_mount)"
     exit 0
@@ -40,7 +44,7 @@ remove_odm_umounts() {
         $5 == "/odm" || index($5, "/odm/") == 1 {
             for (i = 7; i <= NF; i++) {
                 if ($i == "-") {
-                    if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk" || index($4, "/adb/modules/") > 0 || index($(i + 2), "/loop") > 0) {
+                    if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk" || $(i + 2) == "ricoh_pop_x9u" || index($4, "/adb/modules/") > 0 || index($(i + 2), "/loop") > 0) {
                         print $5
                     }
                     break
@@ -71,33 +75,36 @@ bind_library() {
     TARGET="/odm/lib64/$NAME"
     if [ ! -f "$SOURCE" ] || [ ! -f "$TARGET" ]; then
         log "lib bind skip $TARGET"
-        return 0
+        return 1
     fi
     chown root:root "$SOURCE"
     chmod 0644 "$SOURCE"
     chcon "$LABEL" "$SOURCE" 2>>"$LOG" || true
     if mount --bind "$SOURCE" "$TARGET" >> "$LOG" 2>&1; then
         log "lib bind ok $TARGET"
-    else
-        log "lib bind FAIL $TARGET"
+        return 0
     fi
+    log "lib bind FAIL $TARGET"
+    return 1
 }
 
 bind_file() {
     SOURCE="$1"
     TARGET="$2"
+    LABEL=${3:-u:object_r:vendor_configs_file:s0}
     if [ ! -f "$SOURCE" ] || [ ! -f "$TARGET" ]; then
         log "file bind skip $TARGET"
-        return 0
+        return 1
     fi
     chown root:root "$SOURCE"
     chmod 0644 "$SOURCE"
-    chcon u:object_r:vendor_configs_file:s0 "$SOURCE" 2>>"$LOG" || true
+    chcon "$LABEL" "$SOURCE" 2>>"$LOG" || true
     if mount --bind "$SOURCE" "$TARGET" >> "$LOG" 2>&1; then
         log "file bind ok $TARGET"
-    else
-        log "file bind FAIL $TARGET"
+        return 0
     fi
+    log "file bind FAIL $TARGET"
+    return 1
 }
 
 label_tree() {
@@ -148,90 +155,127 @@ if is_nomount_active; then
     fi
 fi
 
-ETC_MOUNTED=0
-LIB_MOUNTED=0
-if [ -s /odm/etc/camera/meishe_lut/polaroid_sdr.mslut ] &&
-   [ -s /odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini ] &&
-   cmp -s "$ODM_ROOT/etc/camera/config/camera_unit_feature_config.protobuf" /odm/etc/camera/config/camera_unit_feature_config.protobuf; then
-    ETC_MOUNTED=1
+# 1. /odm/etc static configs, audio, gamma, meishe_lut, and basictone (content + vendor_configs_file label).
+ETC_MOUNTED=1
+for NAME in camera_unit_config camera_unit_feature_config.protobuf oplus_camera_config oplus_camera_algo_switch_config oplus_camera_aps_config oplus_camera_preview_decision_config.json; do
+    if ! cmp -s "$ODM_ROOT/etc/camera/config/$NAME" "/odm/etc/camera/config/$NAME" ||
+       ! has_label "/odm/etc/camera/config/$NAME" vendor_configs_file; then
+        ETC_MOUNTED=0
+        break
+    fi
+done
+if [ "$ETC_MOUNTED" = "1" ]; then
+    for NAME in gamma_preview_sdr_conf.json gamma_quick_sdr_conf.json gamma_preview_hdr_conf.json; do
+        if ! cmp -s "$ODM_ROOT/etc/camera/$NAME" "/odm/etc/camera/$NAME" ||
+           ! has_label "/odm/etc/camera/$NAME" vendor_configs_file; then
+            ETC_MOUNTED=0
+            break
+        fi
+    done
 fi
-if [ -s /odm/lib64/libBasicTonePhotoX10.so ] &&
-   cmp -s "$ODM_ROOT/lib64/libAlgoInterface.so" /odm/lib64/libAlgoInterface.so &&
-   cmp -s "$ODM_ROOT/lib64/libmsnativefilter.so" /odm/lib64/libmsnativefilter.so; then
-    LIB_MOUNTED=1
-fi
-
-if [ "$ETC_MOUNTED" = "1" ] && [ "$LIB_MOUNTED" = "1" ]; then
-    # If an install-time image metamodule (e.g. EROFS image) missed boot-generated files, bind only those.
-    if [ -f "$HWOUT" ] && ! cmp -s "$HWOUT" "$HWCFG"; then
-        bind_file "$HWOUT" "$HWCFG"
+if [ "$ETC_MOUNTED" = "1" ]; then
+    if ! cmp -s "$ODM_ROOT/etc/audio/audio_policy_volumes.xml" /odm/etc/audio/audio_policy_volumes.xml ||
+       ! has_label /odm/etc/audio/audio_policy_volumes.xml vendor_configs_file ||
+       [ ! -s /odm/etc/camera/meishe_lut/polaroid_sdr.mslut ] ||
+       [ ! -s /odm/etc/camera/meishe_lut/fuji-nc.bin ] ||
+       ! has_label /odm/etc/camera/meishe_lut/polaroid_sdr.mslut vendor_configs_file ||
+       [ ! -s /odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini ] ||
+       [ ! -d /odm/etc/camera/basictone/setting ] ||
+       ! has_label /odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini vendor_configs_file ||
+       [ ! -s /odm/etc/camera/basictone/lmt/LMTPhotoLut0 ] ||
+       ! has_label /odm/etc/camera/basictone/lmt/LMTPhotoLut0 vendor_configs_file; then
+        ETC_MOUNTED=0
     fi
-    if [ -f "$MODDIR/merged/og_ready" ] && [ -f "$UIOUT" ] && ! cmp -s "$UIOUT" "$UILAYER"; then
-        bind_library camera.oemlayer.uilayer.so u:object_r:vendor_file:s0
-    fi
-    # Only bind over an overlay if its backing filesystem failed to preserve the SP-HAL SELinux xattr.
-    if ! ls -Z /odm/lib64/libBasicTonePhotoX9.so 2>/dev/null | grep -q ':same_process_hal_file:' ||
-       ! ls -Z /odm/lib64/libAlgoInterface.so 2>/dev/null | grep -q ':same_process_hal_file:'; then
-        for NAME in libAlgoInterface.so libmsnativefilter.so libBasicTonePhotoX9.so libBasicTonePhotoX10.so libBasicTonePhoto.so; do
-            bind_library "$NAME" u:object_r:same_process_hal_file:s0
-        done
-    fi
-    if [ -f "$MODDIR/merged/og_ready" ] && [ -f "$UIOUT" ] &&
-       ! ls -Z "$UILAYER" 2>/dev/null | grep -q ':vendor_file:'; then
-        bind_library camera.oemlayer.uilayer.so u:object_r:vendor_file:s0
-    fi
-    remove_odm_umounts
-    log "polaroid=$(ls -l /odm/etc/camera/meishe_lut/polaroid_sdr.mslut 2>&1)"
-    log "host_film=$(ls -l /odm/etc/camera/meishe_lut/fuji-nc.bin 2>&1)"
-    log "retro_ini=$(ls -l /odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini 2>&1)"
-    log "host_setting=$(ls -d /odm/etc/camera/basictone/setting 2>&1)"
-    log "lib_x10=$(ls -l /odm/lib64/libBasicTonePhotoX10.so 2>&1)"
-    log "lib_algo=$(ls -l /odm/lib64/libAlgoInterface.so 2>&1)"
-    log "post-mount metamodule ok"
-    exit 0
 fi
 
-# Fallback when no metamodule mounted /odm/etc or /odm/lib64.
 if [ "$ETC_MOUNTED" != "1" ]; then
     for NAME in camera_unit_config camera_unit_feature_config.protobuf oplus_camera_config oplus_camera_algo_switch_config oplus_camera_aps_config oplus_camera_preview_decision_config.json; do
-        bind_file "$ODM_ROOT/etc/camera/config/$NAME" "/odm/etc/camera/config/$NAME"
+        bind_file "$ODM_ROOT/etc/camera/config/$NAME" "/odm/etc/camera/config/$NAME" || true
     done
-    bind_file "$ODM_ROOT/etc/audio/audio_policy_volumes.xml" /odm/etc/audio/audio_policy_volumes.xml
+    bind_file "$ODM_ROOT/etc/audio/audio_policy_volumes.xml" /odm/etc/audio/audio_policy_volumes.xml || true
     bind_merged_dir /odm/etc/camera/meishe_lut "$ODM_ROOT/etc/camera/meishe_lut" "$MODDIR/merged/meishe_lut" /odm/etc/camera/meishe_lut
     bind_merged_dir /odm/etc/camera/basictone "$ODM_ROOT/etc/camera/basictone" "$MODDIR/merged/basictone" /odm/etc/camera/basictone
-    for LENS in main wide tele; do
-        NAME="com.qti.tuned.lighthouse${LENS}.bin"
-        SOURCE="$ODM_ROOT/lib64/camera/$NAME"
-        TARGET="/odm/lib64/camera/$NAME"
-        if [ ! -f "$SOURCE" ] || [ ! -f "$TARGET" ]; then
-            log "isp bind skip $TARGET"
-            continue
-        fi
-        chown root:root "$SOURCE"
-        chmod 0644 "$SOURCE"
-        chcon u:object_r:vendor_file:s0 "$SOURCE" 2>>"$LOG" || true
-        if mount --bind "$SOURCE" "$TARGET" >>"$LOG" 2>&1; then
-            log "isp bind ok $TARGET"
-        else
-            log "isp bind FAIL $TARGET"
-        fi
-    done
     for NAME in gamma_preview_sdr_conf.json gamma_quick_sdr_conf.json gamma_preview_hdr_conf.json; do
-        bind_file "$ODM_ROOT/etc/camera/$NAME" "/odm/etc/camera/$NAME"
+        bind_file "$ODM_ROOT/etc/camera/$NAME" "/odm/etc/camera/$NAME" || true
     done
-    if [ -f "$HWOUT" ]; then
-        bind_file "$HWOUT" "$HWCFG"
+fi
+
+# Dynamic CameraHWConfiguration.config: checked independently so install-time image or partial metamodules still get it.
+if [ -f "$HWOUT" ]; then
+    if ! cmp -s "$HWOUT" "$HWCFG" || ! has_label "$HWCFG" vendor_configs_file; then
+        bind_file "$HWOUT" "$HWCFG" || true
     fi
 fi
 
-if [ "$LIB_MOUNTED" != "1" ]; then
-    for NAME in libAlgoInterface.so libmsnativefilter.so libBasicTonePhotoX9.so libBasicTonePhotoX10.so libBasicTonePhoto.so; do
-        bind_library "$NAME" u:object_r:same_process_hal_file:s0
+# 2. /odm/lib64 BasicTone router & backends (must precede child binds under /odm/lib64 so any overlay
+# mount or rollback happens first): when no metamodule created the new X9/X10 backend paths, try a
+# read-only OverlayFS preserving stock /odm/lib64; never leave the router active without both backends.
+LIB_OVERLAY=0
+if [ ! -f /odm/lib64/libBasicTonePhotoX9.so ] || [ ! -f /odm/lib64/libBasicTonePhotoX10.so ]; then
+    if mount -t overlay ricoh_pop_x9u -o "lowerdir=$ODM_ROOT/lib64:/odm/lib64" /odm/lib64 >> "$LOG" 2>&1; then
+        LIB_OVERLAY=1
+        log "lib64 fallback overlay ok"
+    fi
+fi
+
+if [ -f /odm/lib64/libBasicTonePhotoX9.so ] && [ -f /odm/lib64/libBasicTonePhotoX10.so ]; then
+    BACKENDS_OK=1
+    for NAME in libBasicTonePhotoX9.so libBasicTonePhotoX10.so; do
+        if ! cmp -s "$ODM_ROOT/lib64/$NAME" "/odm/lib64/$NAME" ||
+           ! has_label "/odm/lib64/$NAME" same_process_hal_file; then
+            bind_library "$NAME" u:object_r:same_process_hal_file:s0 || BACKENDS_OK=0
+        fi
     done
-    if [ -f "$MODDIR/merged/og_ready" ] && [ -f "$UIOUT" ]; then
-        bind_library camera.oemlayer.uilayer.so u:object_r:vendor_file:s0
+    if [ "$BACKENDS_OK" = "1" ]; then
+        if ! cmp -s "$ODM_ROOT/lib64/libBasicTonePhoto.so" /odm/lib64/libBasicTonePhoto.so ||
+           ! has_label /odm/lib64/libBasicTonePhoto.so same_process_hal_file; then
+            if ! bind_library libBasicTonePhoto.so u:object_r:same_process_hal_file:s0; then
+                log "basictone router FAIL: router bind failed"
+            fi
+        fi
+    else
+        if [ "$LIB_OVERLAY" = "1" ]; then
+            umount -l /odm/lib64 >> "$LOG" 2>&1 || true
+            LIB_OVERLAY=0
+        fi
+        log "basictone router FAIL: X9/X10 backend bind/label failed, reverted to stock libBasicTonePhoto.so"
+    fi
+else
+    log "basictone router FAIL: missing X9/X10 backends in /odm/lib64 (no metamodule or overlay support), keeping stock libBasicTonePhoto.so"
+fi
+
+# 3. /odm/lib64/camera ISP tuning binaries (content + vendor_file label).
+ISP_MOUNTED=1
+for LENS in main wide tele; do
+    NAME="com.qti.tuned.lighthouse${LENS}.bin"
+    if ! cmp -s "$ODM_ROOT/lib64/camera/$NAME" "/odm/lib64/camera/$NAME" ||
+       ! has_label "/odm/lib64/camera/$NAME" vendor_file; then
+        ISP_MOUNTED=0
+        bind_file "$ODM_ROOT/lib64/camera/$NAME" "/odm/lib64/camera/$NAME" u:object_r:vendor_file:s0 || true
+    fi
+done
+
+# 4. Remaining /odm/lib64 SP-HAL libraries.
+for NAME in libAlgoInterface.so libmsnativefilter.so; do
+    if ! cmp -s "$ODM_ROOT/lib64/$NAME" "/odm/lib64/$NAME" ||
+       ! has_label "/odm/lib64/$NAME" same_process_hal_file; then
+        bind_library "$NAME" u:object_r:same_process_hal_file:s0 || true
+    fi
+done
+
+# Dynamic OpenGate UI layer: mounted only when the live CameraHWConfiguration.config actually carries the OpenGate rows.
+if [ -f "$MODDIR/merged/og_ready" ] && [ -f "$UIOUT" ] && [ -f "$HWOUT" ] &&
+   cmp -s "$HWOUT" "$HWCFG" && has_label "$HWCFG" vendor_configs_file; then
+    if ! cmp -s "$UIOUT" "$UILAYER" || ! has_label "$UILAYER" vendor_file; then
+        bind_library camera.oemlayer.uilayer.so u:object_r:vendor_file:s0 || true
     fi
 fi
 
 remove_odm_umounts
-log "post-mount fallback end"
+log "polaroid=$(ls -lZ /odm/etc/camera/meishe_lut/polaroid_sdr.mslut 2>&1)"
+log "host_film=$(ls -lZ /odm/etc/camera/meishe_lut/fuji-nc.bin 2>&1)"
+log "retro_ini=$(ls -lZ /odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini 2>&1)"
+log "host_setting=$(ls -dZ /odm/etc/camera/basictone/setting 2>&1)"
+log "lib_x10=$(ls -lZ /odm/lib64/libBasicTonePhotoX10.so 2>&1)"
+log "lib_algo=$(ls -lZ /odm/lib64/libAlgoInterface.so 2>&1)"
+log "post-mount end (etc=$ETC_MOUNTED isp=$ISP_MOUNTED lib_overlay=$LIB_OVERLAY)"

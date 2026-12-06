@@ -14,7 +14,7 @@ if [ -x "$KSUD" ]; then
         $5 == "/odm" || index($5, "/odm/") == 1 {
             for (i = 7; i <= NF; i++) {
                 if ($i == "-") {
-                    if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk" || index($4, "/adb/modules/") > 0 || index($(i + 2), "/loop") > 0) {
+                    if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk" || $(i + 2) == "ricoh_pop_x9u" || index($4, "/adb/modules/") > 0 || index($(i + 2), "/loop") > 0) {
                         print $5
                     }
                     break
