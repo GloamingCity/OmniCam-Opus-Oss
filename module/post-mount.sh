@@ -176,13 +176,15 @@ fi
 if [ "$ETC_MOUNTED" = "1" ]; then
     if ! cmp -s "$ODM_ROOT/etc/audio/audio_policy_volumes.xml" /odm/etc/audio/audio_policy_volumes.xml ||
        ! has_label /odm/etc/audio/audio_policy_volumes.xml vendor_configs_file ||
-       [ ! -s /odm/etc/camera/meishe_lut/polaroid_sdr.mslut ] ||
+       ! cmp -s "$ODM_ROOT/etc/camera/meishe_lut/polaroid_sdr.mslut" /odm/etc/camera/meishe_lut/polaroid_sdr.mslut ||
        [ ! -s /odm/etc/camera/meishe_lut/fuji-nc.bin ] ||
        ! has_label /odm/etc/camera/meishe_lut/polaroid_sdr.mslut vendor_configs_file ||
-       [ ! -s /odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini ] ||
+       ! cmp -s "$ODM_ROOT/etc/camera/basictone/setting_Retro/SimTool_Master.ini" /odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini ||
+       ! cmp -s "$ODM_ROOT/etc/camera/basictone/setting/SimTool_Palette_Photo_Normal.ini" /odm/etc/camera/basictone/setting/SimTool_Palette_Photo_Normal.ini ||
        [ ! -d /odm/etc/camera/basictone/setting ] ||
        ! has_label /odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini vendor_configs_file ||
-       [ ! -s /odm/etc/camera/basictone/lmt/LMTPhotoLut0 ] ||
+       ! has_label /odm/etc/camera/basictone/setting/SimTool_Palette_Photo_Normal.ini vendor_configs_file ||
+       ! cmp -s "$ODM_ROOT/etc/camera/basictone/lmt/LMTPhotoLut0" /odm/etc/camera/basictone/lmt/LMTPhotoLut0 ||
        ! has_label /odm/etc/camera/basictone/lmt/LMTPhotoLut0 vendor_configs_file; then
         ETC_MOUNTED=0
     fi
@@ -208,13 +210,34 @@ if [ -f "$HWOUT" ]; then
 fi
 
 # 2. /odm/lib64 BasicTone router & backends (must precede child binds under /odm/lib64 so any overlay
-# mount or rollback happens first): when no metamodule created the new X9/X10 backend paths, try a
-# read-only OverlayFS preserving stock /odm/lib64; never leave the router active without both backends.
+# mount or rollback happens first): when no metamodule created the new X9/X10 backend paths, stage only
+# the 3 BasicTone libraries (~1.1 MB) in a tmpfs lowerdir (avoiding f2fs/fscrypt overlayfs rejection and
+# avoiding accidental exposure of unstaged files) and overlay /odm/lib64; never bind the router without
+# both backends present and labeled.
 LIB_OVERLAY=0
+BT_LOWER=$MODDIR/merged/bt_lower
 if [ ! -f /odm/lib64/libBasicTonePhotoX9.so ] || [ ! -f /odm/lib64/libBasicTonePhotoX10.so ]; then
-    if mount -t overlay ricoh_pop_x9u -o "lowerdir=$ODM_ROOT/lib64:/odm/lib64" /odm/lib64 >> "$LOG" 2>&1; then
-        LIB_OVERLAY=1
-        log "lib64 fallback overlay ok"
+    mkdir -p "$BT_LOWER"
+    if mount -t tmpfs -o size=4M,mode=0755 ricoh_pop_bt "$BT_LOWER" >> "$LOG" 2>&1; then
+        chcon u:object_r:vendor_file:s0 "$BT_LOWER" 2>>"$LOG" || true
+        STAGE_OK=1
+        for NAME in libBasicTonePhoto.so libBasicTonePhotoX9.so libBasicTonePhotoX10.so; do
+            if cp -f "$ODM_ROOT/lib64/$NAME" "$BT_LOWER/$NAME" 2>>"$LOG"; then
+                chown root:root "$BT_LOWER/$NAME"
+                chmod 0644 "$BT_LOWER/$NAME"
+                chcon u:object_r:same_process_hal_file:s0 "$BT_LOWER/$NAME" 2>>"$LOG" || true
+            else
+                STAGE_OK=0
+                break
+            fi
+        done
+        if [ "$STAGE_OK" = "1" ] &&
+           mount -t overlay ricoh_pop_x9u -o "lowerdir=$BT_LOWER:/odm/lib64" /odm/lib64 >> "$LOG" 2>&1; then
+            LIB_OVERLAY=1
+            log "lib64 fallback overlay ok"
+        else
+            umount -l "$BT_LOWER" >> "$LOG" 2>&1 || true
+        fi
     fi
 fi
 
@@ -230,12 +253,18 @@ if [ -f /odm/lib64/libBasicTonePhotoX9.so ] && [ -f /odm/lib64/libBasicTonePhoto
         if ! cmp -s "$ODM_ROOT/lib64/libBasicTonePhoto.so" /odm/lib64/libBasicTonePhoto.so ||
            ! has_label /odm/lib64/libBasicTonePhoto.so same_process_hal_file; then
             if ! bind_library libBasicTonePhoto.so u:object_r:same_process_hal_file:s0; then
+                if [ "$LIB_OVERLAY" = "1" ]; then
+                    umount -l /odm/lib64 >> "$LOG" 2>&1 || true
+                    umount -l "$BT_LOWER" >> "$LOG" 2>&1 || true
+                    LIB_OVERLAY=0
+                fi
                 log "basictone router FAIL: router bind failed"
             fi
         fi
     else
         if [ "$LIB_OVERLAY" = "1" ]; then
             umount -l /odm/lib64 >> "$LOG" 2>&1 || true
+            umount -l "$BT_LOWER" >> "$LOG" 2>&1 || true
             LIB_OVERLAY=0
         fi
         log "basictone router FAIL: X9/X10 backend bind/label failed, reverted to stock libBasicTonePhoto.so"

@@ -44,7 +44,10 @@ for TARGET in $(awk -v root="${MODDIR#/data}/" -v full="$MODDIR/" '
     umount -l "$TARGET" >> "$LOG" 2>&1 || exit 1
 done
 
-rm -rf "$MODDIR/merged/meishe_lut" "$MODDIR/merged/basictone" "$MODDIR/merged/basictone_extra"
+if grep -Fq " $MODDIR/merged/bt_lower " /proc/self/mountinfo 2>/dev/null; then
+    umount -l "$MODDIR/merged/bt_lower" >> "$LOG" 2>&1 || true
+fi
+rm -rf "$MODDIR/merged/bt_lower" "$MODDIR/merged/meishe_lut" "$MODDIR/merged/basictone" "$MODDIR/merged/basictone_extra"
 mkdir -p "$MODDIR/merged"
 
 HWCFG=/odm/etc/camera/CameraHWConfiguration.config
