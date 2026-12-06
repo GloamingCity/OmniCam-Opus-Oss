@@ -41,6 +41,7 @@ final class GrEffectTransport {
     private static void hookPreviewLut(final Symbols symbols, ClassLoader classLoader) {
         final ThreadLocal<Boolean> loadingGrCall = new ThreadLocal<>();
         final ThreadLocal<String> loadingGrDir = new ThreadLocal<>();
+        final ThreadLocal<Boolean> expectedInit = new ThreadLocal<>();
         XposedBridge.hookMethod(symbols.method("Lut3d.load"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 boolean gr = "gr".equals(param.args[2]);
@@ -48,12 +49,14 @@ final class GrEffectTransport {
                 boolean loads = param.args.length > 0 && param.args[0] instanceof Integer && (Integer) param.args[0] != -1;
                 lutManager = param.thisObject;
                 inGrPreview = gr;
+                expectedInit.set(Boolean.FALSE);
                 if (gr && loads) {
                     lastGrLoadArgs = param.args.clone();
                     String desiredDir = GrLmtFiles.ensure() ? GR_LMT_DIR : null;
                     // Entering GR or switching between stock fallback and recovered GR tables must bypass the manager's cache shortcut.
                     if (!wasGr || !String.valueOf(desiredDir).equals(String.valueOf(loadedPreviewDir))) {
                         Lut3dInvalidate.now(param.thisObject, param.args);
+                        expectedInit.set(Boolean.TRUE);
                     }
                     loadingGrCall.set(Boolean.TRUE);
                     loadingGrDir.set(desiredDir);
@@ -69,22 +72,26 @@ final class GrEffectTransport {
             }
 
             @Override protected void afterHookedMethod(MethodHookParam param) {
-                if (param.hasThrowable()) loadedPreviewDir = null;
+                if (param.hasThrowable() || (Boolean.TRUE.equals(expectedInit.get()) && Boolean.FALSE.equals(param.getResult()))) {
+                    loadedPreviewDir = null;
+                }
                 loadingGrCall.remove();
                 loadingGrDir.remove();
+                expectedInit.remove();
             }
         });
         XposedBridge.hookAllMethods(XposedHelpers.findClass("com.oplus.ocs.camera.CombineLutHelper", classLoader), "init",
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     if (!Boolean.TRUE.equals(loadingGrCall.get())) return;
+                    expectedInit.set(Boolean.TRUE);
                     String dir = loadingGrDir.get();
                     if (dir != null) param.args[0] = dir;
                 }
 
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     if (!Boolean.TRUE.equals(loadingGrCall.get())) return;
-                    loadedPreviewDir = param.hasThrowable() ? null : loadingGrDir.get();
+                    loadedPreviewDir = (param.hasThrowable() || Boolean.FALSE.equals(param.getResult())) ? null : loadingGrDir.get();
                 }
             });
     }

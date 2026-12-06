@@ -9,6 +9,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Symbols;
+import local.jiege.hook.masterlut.MasterLutSlots;
 
 /**
  * Keeps the 36 Ricoh GR adjustment tables (SC16/32, CWCM16/32) present in files/ricoh_gr/lmt.
@@ -19,7 +20,7 @@ import local.jiege.hook.common.Symbols;
  * (~41 KB compressed) and re-extracted on demand; the unchanged stock LMT entries under the same
  * directory are served from /odm/etc/camera/basictone/lmt by grRemapPath (gr_basictone.cpp).
  */
-final class GrLmtFiles {
+public final class GrLmtFiles {
     static final String DIR = "/data/user/0/com.oplus.camera/files/ricoh_gr/lmt";
     private static final String STOCK_DIR = "/odm/etc/camera/basictone/lmt";
     private static final String ASSET_PREFIX = "assets/gr_adjustment_lmt/";
@@ -31,9 +32,11 @@ final class GrLmtFiles {
     private GrLmtFiles() {}
 
     /** Ensures the GR LMT directory is ready for preview and capture; false when neither staged nor recoverable. */
-    static boolean ensure() {
+    public static boolean ensure() {
         File dir = new File(DIR);
         if (allTablesPresent(dir)) return stockTablesReachable(dir);
+        boolean restored = false;
+        boolean ready;
         synchronized (GrLmtFiles.class) {
             if (allTablesPresent(dir)) return stockTablesReachable(dir);
             if (!dir.isDirectory() && !dir.mkdirs()) {
@@ -41,9 +44,14 @@ final class GrLmtFiles {
                 return false;
             }
             int staged = extractMissing(dir);
-            if (staged > 0) Log.i(TAG, "GR LMT tables restored (" + staged + " files)");
-            return allTablesPresent(dir) && stockTablesReachable(dir);
+            if (staged > 0) {
+                restored = true;
+                Log.i(TAG, "GR LMT tables restored (" + staged + " files)");
+            }
+            ready = allTablesPresent(dir) && stockTablesReachable(dir);
         }
+        if (restored) MasterLutSlots.onGrTablesRestored();
+        return ready;
     }
 
     private static boolean allTablesPresent(File dir) {
