@@ -51,7 +51,8 @@ final class GrLmtFiles {
         for (String prefix : PREFIXES) {
             long expected = expectedSize(prefix);
             for (int i = 0; i < 9; i++) {
-                if (new File(dir, prefix + i).length() != expected) return false;
+                File f = new File(dir, prefix + i);
+                if (!f.isFile() || f.length() != expected) return false;
             }
         }
         return true;
@@ -76,7 +77,7 @@ final class GrLmtFiles {
                 for (int i = 0; i < 9; i++) {
                     String name = prefix + i;
                     File target = new File(dir, name);
-                    if (target.length() == expected) continue;
+                    if (target.isFile() && target.length() == expected) continue;
                     if (writeTable(apk, name, expected, target, suffix, buffer)) staged++;
                 }
             }
@@ -98,7 +99,7 @@ final class GrLmtFiles {
                 }
             }
             if (total == expected && tmp.renameTo(target)) return true;
-            return target.length() == expected;
+            return target.isFile() && target.length() == expected;
         } catch (Throwable error) {
             return false;
         } finally {
