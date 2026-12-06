@@ -7,12 +7,14 @@ if [ ! -d "$ODM_ROOT" ] || [ -L "$ODM_ROOT" ]; then
 fi
 
 # Same as post-mount.sh, in case Hybrid Mount registered an /odm overlay after that ran.
-if [ -x /data/adb/ksud ]; then
+KSUD=/data/adb/ksud
+[ -x "$KSUD" ] || KSUD=/data/adb/ksu/bin/ksud
+if [ -x "$KSUD" ]; then
     for MNT in $(awk '
         $5 == "/odm" || index($5, "/odm/") == 1 {
             for (i = 7; i <= NF; i++) {
                 if ($i == "-") {
-                    if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk") {
+                    if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk" || index($4, "/adb/modules/") > 0 || index($(i + 2), "/loop") > 0) {
                         print $5
                     }
                     break
@@ -20,7 +22,7 @@ if [ -x /data/adb/ksud ]; then
             }
         }
     ' /proc/self/mountinfo | sort -u); do
-        /data/adb/ksud umount remove "$MNT" > /dev/null 2>&1 || true
+        "$KSUD" umount remove "$MNT" > /dev/null 2>&1 || true
     done
 fi
 PREF_DIR=/data/user/0/com.oplus.camera/shared_prefs

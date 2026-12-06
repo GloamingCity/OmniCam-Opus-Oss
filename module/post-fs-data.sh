@@ -3,8 +3,15 @@
 # before the metamodule (NoMount / Hybrid Mount / OverlayFS) mounts or redirects system/odm.
 MODDIR=${0%/*}
 LOG=$MODDIR/bind.log
-NM_BIN=/data/adb/modules/nomount/bin/nm
 set -u
+
+NM_BIN=/data/adb/modules/nomount/bin/nm
+for CANDIDATE in /data/adb/modules/nomount/bin/nm /data/adb/ksu/bin/nm /data/adb/ap/bin/nm; do
+    if [ -x "$CANDIDATE" ]; then
+        NM_BIN=$CANDIDATE
+        break
+    fi
+done
 
 ODM_ROOT=$MODDIR/odm
 if [ ! -d "$ODM_ROOT" ] || [ -L "$ODM_ROOT" ]; then
@@ -19,7 +26,7 @@ log() {
 log "begin"
 
 # Release any legacy bind mounts from this module under /odm/ (e.g. hot update / soft reboot).
-for TARGET in $(awk -v root="${MODDIR#/data}/" 'index($4, root) == 1 && index($5, "/odm/") == 1 { print $1, $5 }' /proc/self/mountinfo | sort -rn | cut -d ' ' -f 2); do
+for TARGET in $(awk -v root="${MODDIR#/data}/" -v full="$MODDIR/" '(index($4, root) == 1 || index($4, full) == 1) && index($5, "/odm/") == 1 { print $1, $5 }' /proc/self/mountinfo | sort -rn | cut -d ' ' -f 2); do
     log "release $TARGET"
     umount -l "$TARGET" >> "$LOG" 2>&1 || exit 1
 done
@@ -38,14 +45,20 @@ if [ -x "$NM_BIN" ] && "$NM_BIN" version >/dev/null 2>&1; then
     "$NM_BIN" rule del "$UILAYER" >> "$LOG" 2>&1 || true
 fi
 
+if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ] || [ -f "$MODDIR/skip_mount" ]; then
+    rm -f "$HWOUT" "$UIOUT" "$MODDIR/merged/og_ready"
+    log "module disabled or skip_mount"
+    exit 0
+fi
+
 # Cache the clean stock CameraHWConfiguration.config on cold boot (before metamount.sh overlays /odm),
-# so a userspace soft reboot under OverlayFS still patches from the unmodified stock file.
+# so a userspace soft reboot under OverlayFS / Magic Mount / VFS redirectors still patches from stock.
 HWSTOCK=$MODDIR/merged/CameraHWConfiguration.stock
 OVERLAID=$(awk '
     $5 == "/odm" || $5 == "/odm/etc" || $5 == "/odm/etc/camera" || $5 == "/odm/etc/camera/CameraHWConfiguration.config" {
         for (i = 7; i <= NF; i++) {
             if ($i == "-") {
-                if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk") {
+                if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk" || index($4, "/adb/modules/") > 0 || index($(i + 2), "/loop") > 0) {
                     print 1
                 }
                 break
@@ -53,7 +66,9 @@ OVERLAID=$(awk '
         }
     }
 ' /proc/self/mountinfo)
-if [ -z "$OVERLAID" ] && [ -f "$HWCFG" ]; then
+if [ -z "$OVERLAID" ] && [ -f "$HWCFG" ] &&
+   { [ ! -f "$HWOUT" ] || ! cmp -s "$HWCFG" "$HWOUT"; } &&
+   ! grep -q '0x800040' "$HWCFG"; then
     cp -f "$HWCFG" "$HWSTOCK"
 fi
 HWBASE=$HWSTOCK

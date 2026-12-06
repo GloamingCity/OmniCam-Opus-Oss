@@ -1,10 +1,17 @@
 #!/system/bin/sh
-# Verify metamodule /odm injection (NoMount / Hybrid Mount) without redundant bind mounts,
+# Verify metamodule /odm injection (NoMount / Hybrid Mount / OverlayFS) without redundant bind mounts,
 # and fall back to mount --bind only when no metamodule mounted /odm.
 MODDIR=${0%/*}
 LOG=$MODDIR/bind.log
-NM_BIN=/data/adb/modules/nomount/bin/nm
 set -u
+
+NM_BIN=/data/adb/modules/nomount/bin/nm
+for CANDIDATE in /data/adb/modules/nomount/bin/nm /data/adb/ksu/bin/nm /data/adb/ap/bin/nm; do
+    if [ -x "$CANDIDATE" ]; then
+        NM_BIN=$CANDIDATE
+        break
+    fi
+done
 
 ODM_ROOT=$MODDIR/odm
 if [ ! -d "$ODM_ROOT" ] || [ -L "$ODM_ROOT" ]; then
@@ -15,18 +22,25 @@ log() {
     echo "$1" >> "$LOG"
 }
 
-# Hybrid Mount registers each overlay it creates in KernelSU's umount list, and KernelSU unmounts the
-# list for every app whose profile does not turn that off; the profile is set only in the manager
-# and KernelSU drops it when the app is reset. Camera and gallery both need these /odm files, so any
-# overlay mountpoint under /odm is removed from the list. Under VFS redirectors (NoMount) there are
-# no /odm overlay entries in mountinfo, so this is a no-op.
+if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ] || [ -f "$MODDIR/skip_mount" ]; then
+    log "post-mount skipped (disabled or skip_mount)"
+    exit 0
+fi
+
+# Hybrid Mount / OverlayFS metamodules register each mount they create in KernelSU's umount list,
+# and KernelSU unmounts the list for every app whose profile does not turn that off; the profile is
+# set only in the manager and KernelSU drops it when the app is reset. Camera and gallery both need
+# these /odm files, so any module mountpoint under /odm is removed from the list. Under VFS
+# redirectors (NoMount) there are no /odm module entries in mountinfo, so this is a no-op.
 remove_odm_umounts() {
-    [ -x /data/adb/ksud ] || return 0
+    KSUD=/data/adb/ksud
+    [ -x "$KSUD" ] || KSUD=/data/adb/ksu/bin/ksud
+    [ -x "$KSUD" ] || return 0
     for MNT in $(awk '
         $5 == "/odm" || index($5, "/odm/") == 1 {
             for (i = 7; i <= NF; i++) {
                 if ($i == "-") {
-                    if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk") {
+                    if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk" || index($4, "/adb/modules/") > 0 || index($(i + 2), "/loop") > 0) {
                         print $5
                     }
                     break
@@ -34,7 +48,7 @@ remove_odm_umounts() {
             }
         }
     ' /proc/self/mountinfo | sort -u); do
-        /data/adb/ksud umount remove "$MNT" > /dev/null 2>&1 || true
+        "$KSUD" umount remove "$MNT" > /dev/null 2>&1 || true
     done
 }
 
@@ -72,8 +86,8 @@ bind_library() {
 bind_file() {
     SOURCE="$1"
     TARGET="$2"
-    if [ ! -f "$SOURCE" ]; then
-        log "file bind missing $SOURCE"
+    if [ ! -f "$SOURCE" ] || [ ! -f "$TARGET" ]; then
+        log "file bind skip $TARGET"
         return 0
     fi
     chown root:root "$SOURCE"
@@ -148,7 +162,13 @@ if [ -s /odm/lib64/libBasicTonePhotoX10.so ] &&
 fi
 
 if [ "$ETC_MOUNTED" = "1" ] && [ "$LIB_MOUNTED" = "1" ]; then
-    remove_odm_umounts
+    # If an install-time image metamodule (e.g. EROFS image) missed boot-generated files, bind only those.
+    if [ -f "$HWOUT" ] && ! cmp -s "$HWOUT" "$HWCFG"; then
+        bind_file "$HWOUT" "$HWCFG"
+    fi
+    if [ -f "$MODDIR/merged/og_ready" ] && [ -f "$UIOUT" ] && ! cmp -s "$UIOUT" "$UILAYER"; then
+        bind_library camera.oemlayer.uilayer.so u:object_r:vendor_file:s0
+    fi
     # Only bind over an overlay if its backing filesystem failed to preserve the SP-HAL SELinux xattr.
     if ! ls -Z /odm/lib64/libBasicTonePhotoX9.so 2>/dev/null | grep -q ':same_process_hal_file:' ||
        ! ls -Z /odm/lib64/libAlgoInterface.so 2>/dev/null | grep -q ':same_process_hal_file:'; then
@@ -160,6 +180,7 @@ if [ "$ETC_MOUNTED" = "1" ] && [ "$LIB_MOUNTED" = "1" ]; then
        ! ls -Z "$UILAYER" 2>/dev/null | grep -q ':vendor_file:'; then
         bind_library camera.oemlayer.uilayer.so u:object_r:vendor_file:s0
     fi
+    remove_odm_umounts
     log "polaroid=$(ls -l /odm/etc/camera/meishe_lut/polaroid_sdr.mslut 2>&1)"
     log "host_film=$(ls -l /odm/etc/camera/meishe_lut/fuji-nc.bin 2>&1)"
     log "retro_ini=$(ls -l /odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini 2>&1)"
@@ -182,6 +203,10 @@ if [ "$ETC_MOUNTED" != "1" ]; then
         NAME="com.qti.tuned.lighthouse${LENS}.bin"
         SOURCE="$ODM_ROOT/lib64/camera/$NAME"
         TARGET="/odm/lib64/camera/$NAME"
+        if [ ! -f "$SOURCE" ] || [ ! -f "$TARGET" ]; then
+            log "isp bind skip $TARGET"
+            continue
+        fi
         chown root:root "$SOURCE"
         chmod 0644 "$SOURCE"
         chcon u:object_r:vendor_file:s0 "$SOURCE" 2>>"$LOG" || true
